@@ -6,7 +6,8 @@ la verificación de inflación artificial (precios falsos de CyberDay)
 y el filtro semántico NLP estricto para erradicar el 'Carcasa Trap'.
 """
 
-from collections import OrderedDict, deque
+from collections import Counter, OrderedDict, deque
+from contextlib import contextmanager
 import logging
 import re
 import threading
@@ -14,7 +15,7 @@ import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from rich.console import Console
 from rich.table import Table
@@ -24,6 +25,7 @@ from glitchhunter_ai.ai_detector.math_detector import MathAnomalyDetector
 from glitchhunter_ai.ai_detector.semantic_filter import SemanticGlitchFilter
 from glitchhunter_ai.core.cart_sniper import generate_direct_add_to_cart_url
 from glitchhunter_ai.core.categories import ACCESSORY_CATEGORY, NON_TECH_CATEGORIES, _normalize as _norm_text, classify_category
+from glitchhunter_ai.core.price_signals import AGGREGATOR_SOURCES
 from glitchhunter_ai.core.price_signals import BULK_EXTREME_DISCOUNT, BULK_MIN_PRODUCTS, _is_retail_price_point, detect_bulk_prices, risk_tier
 from glitchhunter_ai.scrapers.live_feed import KNASTA_DEAL_STATES
 from glitchhunter_ai.core.database import PriceDatabase
@@ -65,8 +67,22 @@ SERVICE_RE = re.compile(
     r"servicio\s+t[eé]cnico|gift\s?card|tarjeta\s+de\s+regalo)\b",
     re.IGNORECASE,
 )
+# Repuestos y servicios de marcas (Fensa, Mademsa): nombran el modelo del equipo completo
+# ("Visita y Conexión Refrigerador SFX530B"), así que no se comparan con el precio de ese equipo
+PART_RE = re.compile(
+    r"\b(?:repuestos?|visita|conexi[oó]n|instalaci[oó]n|mantenci[oó]n|rejillas?|balc[oó]n|estanque|manillas?|tiradores?|"
+    r"burletes?|empaquetaduras?|bandejas?|caj[oó]n(?:es)?|perillas?|quemador(?:es)?|compresor|resistencia|termostato|"
+    r"tarjeta\s+(?:electr[oó]nica|madre|principal)|placa\s+(?:electr[oó]nica|principal)|manguera|filtros?|cubierta|tapa|"
+    r"soportes?|racks?|fundas?|carcasas?|control\s+remoto|cable|adaptador|cargador|bater[ií]a|l[aá]mina|mica|"
+    r"cuerdas|ca[ñn]as|estuche|base\s+para)\b",
+    re.IGNORECASE,
+)
 # Títulos de accesorios que nombran al equipo ("Funda para iPhone 15", "compatible con MacBook")
 PRIORITY_ACCESSORY_RE = re.compile(r"\b(?:para|compatible|compatibles|for|con\s+cable\s+para)\b")
+
+# Diferencia con la mediana de otras tiendas para tratarlo como posible error de precio
+MARKET_GLITCH_MIN_DISCOUNT = 50.0
+CLEARANCE_MIN_EXTREME = 5
 
 GENERIC_BRAND_NAMES = {"generico", "genérico", "oem", "sin marca", "generic", "importado"}
 KNOWN_TECH_BRANDS_RE = re.compile(
@@ -224,6 +240,41 @@ def _interleave_by_store(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
 console = Console()
 
 
+class PipelineBusyError(RuntimeError):
+    """El cerrojo de procesamiento no se liberó a tiempo: la lectura no se procesó y conviene reintentarla."""
+
+
+class OwnedLock:
+    """`threading.Lock` que además sabe si lo tiene el hilo actual."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._owner: Optional[int] = None
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        acquired = self._lock.acquire(blocking, timeout)
+        if acquired:
+            self._owner = threading.get_ident()
+        return acquired
+
+    def release(self) -> None:
+        self._owner = None
+        self._lock.release()
+
+    def locked(self) -> bool:
+        return self._lock.locked()
+
+    def held_by_current_thread(self) -> bool:
+        return self._owner == threading.get_ident()
+
+    def __enter__(self) -> "OwnedLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.release()
+
+
 class GlitchHuntingPipeline:
     """
     Motor central que orquesta la detección colaborativa de bugs de precios.
@@ -256,9 +307,14 @@ class GlitchHuntingPipeline:
         from glitchhunter_ai.core.catalog_rotator import CatalogRotator
         self.catalog_rotator = CatalogRotator(state_db=self.db)
         self._orchestrator_lock = threading.Lock()
-        self._scan_lock = threading.Lock()
-        # Productos con el mismo precio que otros de su tienda en el escaneo en curso (carga masiva)
-        self._bulk_price_counts: Dict[str, int] = {}
+        # Protege el procesamiento y SQLite. Se suelta durante las esperas de red (_network_section)
+        self._scan_lock = OwnedLock()
+        self._dispatch_lock = threading.Lock()   # los avisos salen de a uno (límites de Telegram)
+        self._dispatching: set = set()           # productos cuyo aviso se está enviando ahora
+        # Productos leídos y aún sin analizar: el canal no los publica como oferta antes de saber si son glitch
+        self._in_progress: Counter = Counter()
+        self._in_progress_lock = threading.Lock()
+        self._thread_state = threading.local()
         self.last_direct_scan_skipped = False   # True si el último escaneo directo se omitió por otro en curso
         self.is_scanning = False
         self._rejected_deals: OrderedDict = OrderedDict()   # (product_id, precio) rechazados (acotado a 5000)
@@ -269,6 +325,47 @@ class GlitchHuntingPipeline:
         self._store_inflation_cache: Dict[str, Dict[str, Any]] = {}
         self._store_inflation_cache_ts: float = 0.0
         self._social_radar = None
+
+    @property
+    def _bulk_price_counts(self) -> Dict[str, int]:
+        """
+        Productos con el mismo precio que otros de su tienda en la lectura en curso (carga masiva).
+        Es propio de cada hilo: otra tienda puede procesarse mientras esta espera la red.
+        """
+        if not hasattr(self._thread_state, "bulk_price_counts"):
+            self._thread_state.bulk_price_counts = {}
+        return self._thread_state.bulk_price_counts
+
+    @_bulk_price_counts.setter
+    def _bulk_price_counts(self, counts: Dict[str, int]) -> None:
+        self._thread_state.bulk_price_counts = counts
+
+    @contextmanager
+    def _network_section(self) -> Iterator[None]:
+        """Suelta `_scan_lock` durante una espera de red, si lo tiene este hilo, y lo retoma al salir."""
+        held = self._scan_lock.held_by_current_thread()
+        if held:
+            self._scan_lock.release()
+        try:
+            yield
+        finally:
+            if held:
+                self._scan_lock.acquire()
+
+    @contextmanager
+    def _analyzing(self, product_ids: Iterable[str]) -> Iterator[None]:
+        """Marca productos en análisis para que `publish_new_deals` no se les adelante."""
+        ids = list(product_ids)
+        with self._in_progress_lock:
+            self._in_progress.update(ids)
+        try:
+            yield
+        finally:
+            with self._in_progress_lock:
+                self._in_progress.subtract(ids)
+                for pid in ids:
+                    if self._in_progress[pid] <= 0:
+                        del self._in_progress[pid]
 
     def _get_store_inflation_map(self, ttl_seconds: float = 300.0) -> Dict[str, Dict[str, Any]]:
         """Perfil empírico cacheado de tiendas con inflación crónica de precios de lista."""
@@ -319,6 +416,29 @@ class GlitchHuntingPipeline:
         Verifica stock, gestiona transiciones de estado (correcciones y caídas)
         y detecta anomalías matemáticas y de precios.
         """
+        if not _already_upserted and not self._without_outdated([product]):
+            return None
+        with self._analyzing([product.id]):
+            return self._analyze_product(product, send_notifications, _already_upserted, _baseline_price)
+
+    def _without_outdated(self, products: List[ProductItem]) -> List[ProductItem]:
+        """
+        Quita los precios de agregadores más antiguos que el último que ya tenemos del producto: llegan con
+        horas de retraso y reemplazarían una lectura reciente de la tienda.
+        """
+        delayed = [p for p in products if p.source in AGGREGATOR_SOURCES]
+        if not delayed or not isinstance(self.db, PriceDatabase):
+            return products
+        outdated = self.db.outdated_ids(delayed)
+        return [p for p in products if p.source not in AGGREGATOR_SOURCES or p.id not in outdated]
+
+    def _analyze_product(
+        self,
+        product: ProductItem,
+        send_notifications: bool,
+        _already_upserted: bool,
+        _baseline_price: Optional[float],
+    ) -> Optional[GlitchAlert]:
         # Fase 0: Verificación de Stock (Productos sin stock no generan alertas)
         if not product.in_stock:
             if self.db.get_deal_status(product.id) == "ACTIVE":
@@ -327,7 +447,9 @@ class GlitchHuntingPipeline:
             return None
 
         # Fase 1: Consulta de precio histórico base previo (30d) y persistencia
-        baseline_price = _baseline_price if _baseline_price is not None else self.db.get_baseline_price(product.id, days=30)
+        # Si el lote ya se guardó, la base es la que se calculó antes de guardarlo (aunque sea None):
+        # recalcularla ahora incluiría el precio rebajado y ocultaría la caída.
+        baseline_price = _baseline_price if _already_upserted else self.db.get_baseline_price(product.id, days=30)
         if (
             (product.normal_price is None or product.normal_price <= product.current_price)
             and baseline_price
@@ -345,7 +467,18 @@ class GlitchHuntingPipeline:
             or math_eval.get("is_suspicious")
         )
 
+        market_hint = None
         if not is_candidate:
+            market_hint = self._find_market_gap(product, baseline_price)
+            if market_hint is not None and market_hint.market_discount_pct >= MARKET_GLITCH_MIN_DISCOUNT:
+                # Mucho más barato que en otras tiendas aunque la tienda no muestre rebaja: la mediana del
+                # mercado pasa a ser el "antes" y sigue por los mismos filtros que cualquier candidato
+                product = product.model_copy(update={"normal_price": market_hint.median_price})
+                math_eval = {**self.math_detector.evaluate(product), "is_glitch_candidate": True}
+                is_candidate = True
+
+        if not is_candidate:
+            self._publish_real_drop(product, baseline_price, market_hint)
             if (
                 product.source == "knasta"
                 and getattr(product, "knasta_state", None) in ("OPPORTUNITY", "OPPORTUNITY_BEST", "BELOW_HABITUAL")
@@ -382,7 +515,9 @@ class GlitchHuntingPipeline:
         is_fake_inflation, real_discount, inflation_explanation = (
             self.inflation_verifier.verify_inflation(product, baseline_price=baseline_price)
         )
-        if is_fake_inflation and real_discount < self.inflation_verifier.min_glitch_discount:
+        # Una caída real de 50% o más contra el historial es válida aunque el precio tachado esté inflado
+        min_real = min(self.inflation_verifier.min_glitch_discount, self.math_detector.min_history_discount)
+        if market_hint is None and is_fake_inflation and real_discount < min_real:
             logger.debug(
                 f"🚫 [Inflación Falsa Rechazada] {product.title} "
                 f"({product.store_name}) - {inflation_explanation}"
@@ -416,7 +551,7 @@ class GlitchHuntingPipeline:
                 logger.debug(f"🛡️ [Marketplace Genérico Omitido] {product.title} ({product.store_name}).")
                 return None
 
-        # ⏱️ Confirmación en tiempo real: los precios del agregador llegan con ~40 min de retraso.
+        # ⏱️ Confirmación en tiempo real: los precios del agregador llegan con horas de retraso.
         # Antes de alertar se relee el producto directamente en la tienda (Falabella / Ripley).
         from glitchhunter_ai.config import store_enabled
 
@@ -426,7 +561,8 @@ class GlitchHuntingPipeline:
             and store_enabled(product.store_id)
             and product.source in ("solotodo", "knasta")
         ):
-            fresh = self.direct_reader.fetch_product(product.store_id, str(product.url))
+            with self._network_section():
+                fresh = self.direct_reader.fetch_product(product.store_id, str(product.url))
             if fresh is None:
                 logger.debug(f"[Confirmación] {product.store_id} no respondió; se usa el precio del agregador para {product.id}.")
             else:
@@ -465,12 +601,18 @@ class GlitchHuntingPipeline:
         )
         if is_simulated_test:
             mkt_ref = None
+        elif is_candidate and market_hint is not None:
+            mkt_ref = market_hint
         else:
-            mkt_ref = default_market_reference.get_market_reference(
-                product=product,
-                exclude_store_id=product.store_id,
-                db=self.db,
-            )
+            with self._network_section():
+                mkt_ref = default_market_reference.get_market_reference(
+                    product=product,
+                    exclude_store_id=product.store_id,
+                    db=self.db,
+                )
+
+        if mkt_ref is not None and not self._same_market_product(product, baseline_price, mkt_ref.median_price):
+            mkt_ref = None
 
         # Señal 2: Inflación inter-tiendas. No descarta la alerta (un match erróneo no debe
         # ocultar un glitch real): la marca, penaliza su confianza y omite el push al celular.
@@ -566,10 +708,13 @@ class GlitchHuntingPipeline:
             and not has_mkt_drop
             and not has_knasta_drop
         )
+        # A quien le falta un cero es a un producto aislado: varios con 80%+ en la misma lectura son liquidación
+        clearance_reading = getattr(self._thread_state, "extreme_discounts", 0) >= CLEARANCE_MIN_EXTREME
         if (
             market_inflation
             or pre_event_spike
             or nontech_cheap_trap
+            or (clearance_reading and not (has_hist_drop or has_mkt_drop or has_knasta_drop))
             or (flat_history_contradiction and not (has_mkt_drop or has_knasta_drop))
             or (store_inflated and not (has_hist_drop or has_mkt_drop))
         ):
@@ -690,10 +835,19 @@ class GlitchHuntingPipeline:
         # 🧠 MOTOR DE EXCELENCIA: Revisor Continuo y Registro de Estado
         # Consulta si la oferta ya está registrada y notificada previamente.
         # Si ya existe al mismo precio, actualiza su presencia sin reenviar notificaciones al celular.
+        if product.id in self._dispatching:
+            return None   # otro hilo está enviando el aviso de este mismo producto
+        is_test_product = (
+            product.id.startswith("test-")
+            or product.store_id.startswith("test_")
+            or getattr(product, "is_mock", False)
+        )
+        push_allowed = bool(send_notifications and not is_test_product and not market_inflation and verified_drop)
         is_new_deal, deal_reason = self.db.register_or_update_deal(
             product=product,
             verdict=verdict,
-            alert_id=alert_id
+            alert_id=alert_id,
+            needs_dispatch=push_allowed,
         )
         if not is_new_deal:
             logger.debug(
@@ -753,44 +907,30 @@ class GlitchHuntingPipeline:
         telegram_ok = False
         ntfy_ok = False
         discord_ok = False
-        is_test_product = (
-            product.id.startswith("test-")
-            or product.store_id.startswith("test_")
-            or getattr(product, "is_mock", False)
-        )
-
-        push_allowed = bool(send_notifications and not is_test_product and not market_inflation and verified_drop)
+        llm_rejected = False
         if push_allowed:
-            llm_gate = self.semantic_filter.verify_glitch_with_llm(product, evidence_label)
-            if llm_gate is not None and not llm_gate.get("approved", True):
-                logger.info(
-                    f"🤖 [LLM Filtro] Push omitido para {product.title} ({product.store_name}): {llm_gate.get('reason')}"
-                )
-                push_allowed = False
-
-        if push_allowed:
-            # Despacho por Telegram
+            self._dispatching.add(product.id)
             try:
-                dispatch_ok = self.telegram_dispatcher.send_alert(alert)
-                telegram_ok = bool(dispatch_ok)
+                with self._network_section():
+                    llm_gate = self.semantic_filter.verify_glitch_with_llm(product, evidence_label)
+                    if llm_gate is not None and not llm_gate.get("approved", True):
+                        logger.info(
+                            f"🤖 [LLM Filtro] Push omitido para {product.title} ({product.store_name}): {llm_gate.get('reason')}"
+                        )
+                        llm_rejected = True
+                        push_allowed = False
+                    else:
+                        with self._dispatch_lock:
+                            telegram_ok, ntfy_ok, discord_ok = self._send_push(alert)
                 if telegram_ok:
                     self.db.mark_telegram_sent(alert.alert_id)
                     alert.telegram_sent = True
             except Exception as e:
-                logger.error(f"Error despachando alerta de Telegram para {alert_id}: {e}")
+                logger.error(f"Error despachando la alerta {alert_id}: {e}")
+            finally:
+                self._dispatching.discard(product.id)
 
-            # Despacho push a celular vía ntfy (con apertura automática de URL al presionar)
-            try:
-                ntfy_ok = bool(self.ntfy_dispatcher.send_alert(alert))
-            except Exception as e:
-                logger.error(f"Error despachando notificación push ntfy para {alert_id}: {e}")
-
-            # Despacho enriquecido a Discord Webhook
-            try:
-                discord_ok = bool(self.discord_dispatcher.send_alert(alert))
-            except Exception as e:
-                logger.error(f"Error despachando alerta a Discord para {alert_id}: {e}")
-        else:
+        if not push_allowed:
             logger.debug(
                 f"ℹ️ [Aislamiento Simulación] Notificaciones push externas omitidas para {alert_id} (send_notifications={send_notifications})"
             )
@@ -806,7 +946,7 @@ class GlitchHuntingPipeline:
 
         # Confirmación de despacho en el radar tracked_deals
         is_sim = getattr(self.telegram_dispatcher, "is_simulation", False)
-        if telegram_ok or ntfy_ok or discord_ok or is_sim:
+        if telegram_ok or ntfy_ok or discord_ok or is_sim or llm_rejected:
             self.db.mark_deal_dispatched(product.id)
 
         # Callback a clientes WebSocket si está conectado
@@ -817,6 +957,21 @@ class GlitchHuntingPipeline:
                 logger.warning(f"Error en on_glitch_callback: {e}")
 
         return alert
+
+    def _send_push(self, alert: GlitchAlert) -> tuple:
+        """Envía el aviso por Telegram, ntfy y Discord. Retorna qué canales lo confirmaron."""
+        results = []
+        for channel, dispatcher in (
+            ("Telegram", self.telegram_dispatcher),
+            ("ntfy", self.ntfy_dispatcher),
+            ("Discord", self.discord_dispatcher),
+        ):
+            try:
+                results.append(bool(dispatcher.send_alert(alert)))
+            except Exception as e:
+                logger.error(f"Error despachando la alerta {alert.alert_id} por {channel}: {e}")
+                results.append(False)
+        return tuple(results)
 
     def run_scan(
         self,
@@ -919,6 +1074,7 @@ class GlitchHuntingPipeline:
                             if alert:
                                 all_detected_glitches.append(alert)
                         self._bulk_price_counts = {}
+                        self._thread_state.extreme_discounts = 0
                 except Exception as exc:
                     if fetch_ms == 0.0:
                         fetch_ms = (time.perf_counter() - t_start) * 1000.0
@@ -984,6 +1140,7 @@ class GlitchHuntingPipeline:
             stores = sorted({p.store_id for p in products if p.id in counts})
             logger.info(f"📦 [Carga masiva] {len(counts)} producto(s) con precio repetido en {', '.join(stores)}.")
         self._bulk_price_counts.update(counts)
+        self._thread_state.extreme_discounts = sum(1 for p in products if p.discount_percentage >= 80.0)
 
     def refresh_feed_statuses(self) -> int:
         """Marca como expiradas (o reactiva) las publicaciones del canal según el último precio visto."""
@@ -1111,10 +1268,93 @@ class GlitchHuntingPipeline:
             "normal_price": product.normal_price,
             "discount_pct": round(discount_pct, 1),
             "savings_clp": round(savings_clp, 0),
+            "price_seen_at": product.timestamp.isoformat(),
+            "source": product.source,
         }
         if extra:
             row.update(extra)
         return row
+
+    @staticmethod
+    def _same_market_product(product: ProductItem, baseline_price: Optional[float], median_price: float) -> bool:
+        """
+        False si la referencia de mercado parece de otro producto: repuestos y servicios nombran el modelo del
+        equipo, y su precio normal (o el habitual en nuestro historial) está muy por debajo del precio del equipo.
+        """
+        if PART_RE.search(product.title):
+            return False
+        if baseline_price and baseline_price > 0:
+            return baseline_price >= median_price * 0.5
+        normal = float(product.normal_price or 0.0)
+        return not (normal > product.best_price * 1.02 and normal < median_price * 0.5)
+
+    def _find_market_gap(self, product: ProductItem, baseline_price: Optional[float]) -> Optional[Any]:
+        """
+        Compara con otras tiendas un producto cuyo precio tachado o historial no llama la atención.
+        Retorna la referencia si está bastante más barato que en el mercado, o None.
+        """
+        from glitchhunter_ai.config import (
+            MARKET_CHECK_INTERVAL_SECONDS, MIN_ABSOLUTE_SAVINGS_CLP, REAL_DROP_MIN_DISCOUNT,
+        )
+
+        title = product.title
+        if (
+            not isinstance(self.db, PriceDatabase)
+            or product.id.startswith("test-")
+            or getattr(product, "is_mock", False)
+            or classify_category(title) in NON_TECH_CATEGORIES | {ACCESSORY_CATEGORY}
+            or PART_RE.search(title) or REFURBISHED_RE.search(title) or SERVICE_RE.search(title)
+        ):
+            return None
+        with self._network_section():
+            ref = default_market_reference.get_proactive_reference(
+                product, self.db, query_interval=MARKET_CHECK_INTERVAL_SECONDS,
+            )
+        if (
+            ref is None
+            or ref.market_discount_pct < REAL_DROP_MIN_DISCOUNT
+            or ref.median_price - product.best_price < MIN_ABSOLUTE_SAVINGS_CLP
+            or not self._same_market_product(product, baseline_price, ref.median_price)
+        ):
+            return None
+        return ref
+
+    def _publish_real_drop(self, product: ProductItem, baseline_price: Optional[float], market: Optional[Any]) -> None:
+        """
+        Publica en el canal una baja real que no llega a error de precio: 30%+ bajo su precio habitual en
+        nuestro historial, o bajo la mediana de 3 o más tiendas. El "antes" es ese precio real, no el tachado.
+        """
+        from glitchhunter_ai.config import REAL_DROP_MIN_DISCOUNT, REAL_DROP_MIN_SAVINGS_CLP
+
+        best = product.best_price
+        if product.id.startswith("test-") or getattr(product, "is_mock", False):
+            return
+        if baseline_price and best <= baseline_price * (1 - REAL_DROP_MIN_DISCOUNT / 100.0):
+            reference, source = float(baseline_price), "historial_30d"
+        elif market is not None and market.stores_count >= 3:
+            reference, source = float(market.median_price), "mercado"
+        else:
+            return
+        savings = reference - best
+        if savings < REAL_DROP_MIN_SAVINGS_CLP or SERVICE_RE.search(product.title):
+            return
+        discount = savings / reference * 100.0
+        label = (
+            f"Bajó {discount:.0f}% respecto de su precio habitual" if source == "historial_30d"
+            else f"{discount:.0f}% más barato que {market.stores_count} tiendas"
+        )
+        shown = product.model_copy(update={"normal_price": reference})
+        row = self._build_deal_payload(
+            shown, discount, savings, extra={"verified_drop": True, "evidence_source": source, "evidence_label": label},
+        )
+        try:
+            if self._is_publishable_deal(row, best):
+                self.db.publish_feed_offer(
+                    kind="deal", product_id=product.id, store_id=product.store_id,
+                    best_price=best, discount_pct=discount, payload=row,
+                )
+        except Exception as exc:
+            logger.warning("No se pudo publicar la baja real de %s: %s", product.id, exc)
 
     def _publish_unverified_as_deal(self, product: ProductItem, discount_pct: float, savings_clp: float) -> None:
         """Publica como 'Oferta' un descuento ≥65% sin evidencia independiente (si pasa el filtro de calidad)."""
@@ -1317,6 +1557,8 @@ class GlitchHuntingPipeline:
             seen_family_per_store: set = set()
             checked = 0
             for row in rows:
+                if str(row.get("product_id")) in self._in_progress:
+                    continue   # aún en análisis: puede ser un error de precio; se revisa en la próxima pasada
                 current = float(row.get("current_price") or 0.0)
                 card = row.get("card_price")
                 best = float(card) if card and 0 < float(card) < current else current
@@ -1348,7 +1590,7 @@ class GlitchHuntingPipeline:
                         continue
                     seen_variant_stems.add(vkey)
                 # Categoría consistente para los filtros de la página (los scrapers usan rótulos distintos)
-                row = dict(row, category=classify_category(str(row.get("title") or "")))
+                row = dict(row, category=classify_category(str(row.get("title") or "")), price_seen_at=row.get("timestamp"))
                 post_id = self.db.publish_feed_offer(
                     kind="deal",
                     product_id=row["product_id"],
@@ -1447,6 +1689,7 @@ class GlitchHuntingPipeline:
                         if alert:
                             detected.append(alert)
                 self._bulk_price_counts = {}
+                self._thread_state.extreme_discounts = 0
 
                 logger.info(
                     "⚡ [Escaneo Directo] %d producto(s) revisados en tiempo real en %s, %d alerta(s) nueva(s) (%.0f s).",
@@ -1475,10 +1718,12 @@ class GlitchHuntingPipeline:
         send_notifications: bool = True,
         lock_timeout: float = 120.0,
         latency_ms: Optional[float] = None,
+        raise_if_busy: bool = False,
     ) -> tuple:
         """
         Procesa la lectura de UNA tienda (lectores independientes por tienda). Espera su turno en el
-        cerrojo en vez de saltarse la lectura. Retorna (alertas, ofertas frescas) o ([], 0) si no hubo turno.
+        cerrojo en vez de saltarse la lectura. Retorna (alertas, ofertas frescas) o ([], 0) si no hubo turno
+        (con `raise_if_busy`, lanza PipelineBusyError para que quien envió la lectura la reintente).
         """
         unique: Dict[str, ProductItem] = {}
         for prod in products:
@@ -1508,47 +1753,52 @@ class GlitchHuntingPipeline:
                 finally:
                     self._scan_lock.release()
         if not self._scan_lock.acquire(timeout=lock_timeout):
+            if raise_if_busy:
+                raise PipelineBusyError(f"Procesamiento ocupado: lectura de {store_id} no procesada.")
             logger.warning("⚠️ [Lector %s] %d producto(s) descartados: cerrojo ocupado.", store_id, len(products))
             return [], 0
         detected: List[GlitchAlert] = []
         try:
-            fresh = self.count_fresh_deals(products)
-            baseline_map: Dict[str, Optional[float]] = {}
-            already_upserted = False
-            if (
-                isinstance(self.db, PriceDatabase)
-                and getattr(type(self.db), "upsert_product", None) is PriceDatabase.upsert_product
-                and "upsert_product" not in getattr(self.db, "__dict__", {})
-            ):
-                baseline_map = {
-                    p.id: self.db.get_baseline_price(p.id, days=30)
-                    for p in products
-                    if p.in_stock
-                }
+            products = self._without_outdated(products)
+            with self._analyzing([p.id for p in products]):
+                fresh = self.count_fresh_deals(products)
+                baseline_map: Dict[str, Optional[float]] = {}
+                already_upserted = False
+                if (
+                    isinstance(self.db, PriceDatabase)
+                    and getattr(type(self.db), "upsert_product", None) is PriceDatabase.upsert_product
+                    and "upsert_product" not in getattr(self.db, "__dict__", {})
+                ):
+                    baseline_map = {
+                        p.id: self.db.get_baseline_price(p.id, days=30)
+                        for p in products
+                        if p.in_stock
+                    }
+                    for prod in products:
+                        b_val = baseline_map.get(prod.id)
+                        if (
+                            (prod.normal_price is None or prod.normal_price <= prod.current_price)
+                            and b_val
+                            and b_val > prod.current_price * 1.05
+                        ):
+                            prod.normal_price = float(b_val)
+                    self.db.upsert_products_batch(products)
+                    already_upserted = True
+                self._bulk_price_counts = {}
+                self._note_bulk_prices(products)
                 for prod in products:
-                    b_val = baseline_map.get(prod.id)
-                    if (
-                        (prod.normal_price is None or prod.normal_price <= prod.current_price)
-                        and b_val
-                        and b_val > prod.current_price * 1.05
-                    ):
-                        prod.normal_price = float(b_val)
-                self.db.upsert_products_batch(products)
-                already_upserted = True
-            self._bulk_price_counts = {}
-            self._note_bulk_prices(products)
-            for prod in products:
-                alert = self.process_product(
-                    prod,
-                    send_notifications=send_notifications,
-                    _already_upserted=already_upserted,
-                    _baseline_price=baseline_map.get(prod.id),
-                )
-                if alert:
-                    detected.append(alert)
-            return detected, fresh
+                    alert = self.process_product(
+                        prod,
+                        send_notifications=send_notifications,
+                        _already_upserted=already_upserted,
+                        _baseline_price=baseline_map.get(prod.id),
+                    )
+                    if alert:
+                        detected.append(alert)
+                return detected, fresh
         finally:
             self._bulk_price_counts = {}
+            self._thread_state.extreme_discounts = 0
             self._scan_lock.release()
 
     def publish_tick(self) -> int:

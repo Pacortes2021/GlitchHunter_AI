@@ -16,6 +16,7 @@ from unittest.mock import MagicMock
 from glitchhunter_ai.core.database import PriceDatabase
 from glitchhunter_ai.core.models import ProductItem
 from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline
+from glitchhunter_ai.scrapers.html_stores import HTML_STORES
 from glitchhunter_ai.scrapers.direct_reader import (
     MAGENTO_STORES,
     SHOPIFY_STORES,
@@ -242,7 +243,7 @@ def test_run_direct_scan_searches_watchlist_in_all_direct_stores(tmp_path):
     alerts = pipeline.run_direct_scan(keywords=["galaxy s25"], send_notifications=False)
     assert len(alerts) == 1
     searched = sorted(c.args[0] for c in reader.search.call_args_list)
-    assert searched == sorted(["abc", "falabella", "hp", "jumbo", "paris", "pcfactory", "ripley", "santaisabel", "sodimac", "spdigital", "winpy", *VTEX_STORES, *SHOPIFY_STORES, *MAGENTO_STORES])
+    assert searched == sorted(["abc", "falabella", "hp", "jumbo", "paris", "pcfactory", "ripley", "santaisabel", "sodimac", "spdigital", "winpy", *VTEX_STORES, *SHOPIFY_STORES, *MAGENTO_STORES, *HTML_STORES])
 
     # Sin watchlist ni categorías no consulta nada
     reader.search.reset_mock()
@@ -314,7 +315,7 @@ def test_direct_scan_includes_sodimac(tmp_path):
     reader.fetch_category.return_value = []
     pipeline = _pipeline(tmp_path, reader)
     pipeline.run_direct_scan(keywords=["refrigerador"], send_notifications=False)
-    assert sorted(c.args[0] for c in reader.search.call_args_list) == sorted(["abc", "falabella", "hp", "jumbo", "paris", "pcfactory", "ripley", "santaisabel", "sodimac", "spdigital", "winpy", *VTEX_STORES, *SHOPIFY_STORES, *MAGENTO_STORES])
+    assert sorted(c.args[0] for c in reader.search.call_args_list) == sorted(["abc", "falabella", "hp", "jumbo", "paris", "pcfactory", "ripley", "santaisabel", "sodimac", "spdigital", "winpy", *VTEX_STORES, *SHOPIFY_STORES, *MAGENTO_STORES, *HTML_STORES])
 
 
 # =====================================================================
@@ -825,7 +826,9 @@ def _magento_page(n_items, total):
     return f'<p class="toolbar-amount">Mostrando de <span class="toolbar-number">{total}</span></p><ol>{rows}</ol>'
 
 
-def test_magento_store_with_40_per_page_does_not_overrun_and_pause():
+def test_magento_store_with_40_per_page_does_not_overrun_and_pause(monkeypatch):
+    # Hoy Potros se lee sin parámetros; aquí se prueba la paginación de las demás tiendas Magento
+    monkeypatch.setattr("glitchhunter_ai.scrapers.direct_reader.MAGENTO_PLAIN_URL_STORES", set())
     # Potros ignora product_list_limit=36 y entrega 40 por página: 109 productos = 3 páginas, no 4.
     # Antes se pedía la página 4 (vacía) y la tienda quedaba 10 minutos en pausa por "página sin datos".
     pages = {1: _magento_page(40, 109), 2: _magento_page(40, 109), 3: _magento_page(29, 109),

@@ -22,6 +22,7 @@ from glitchhunter_ai.config import (
     WEB_PORT,
 )
 from glitchhunter_ai.core.models import GlitchAlert, GlitchSeverity
+from glitchhunter_ai.core.price_signals import price_lag_label
 
 logger = logging.getLogger("GlitchHunter.Ntfy")
 
@@ -64,6 +65,10 @@ class NtfyAlertDispatcher:
             f"🏷️ Precio: ${best_price:,.0f} CLP (Normal: ${p.normal_price:,.0f} CLP)".replace(",", "."),
             f"💰 Ahorras: ${v.absolute_savings_clp:,.0f} CLP".replace(",", "."),
         ]
+
+        lag = price_lag_label(p.timestamp, source=p.source)
+        if lag:
+            body_lines.append(f"🕒 {lag}")
 
         if v.is_missing_zero:
             body_lines.append("⚡ Falta de un cero detectada (~10x de caída)")

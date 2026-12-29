@@ -28,6 +28,13 @@ DB_PATH = DATA_DIR / "glitchhunter.db"
 # Umbrales de Detección de Glitch
 MIN_DISCOUNT_PERCENTAGE = float(os.getenv("MIN_DISCOUNT_PERCENTAGE", "65.0"))       # Porcentaje mínimo de descuento para sospecha
 CRITICAL_DISCOUNT_PERCENTAGE = float(os.getenv("CRITICAL_DISCOUNT_PERCENTAGE", "85.0"))  # Umbral para alerta crítica (urgente)
+# Contra nuestro propio historial basta una caída menor: es una rebaja real, no un precio tachado por la tienda
+MIN_HISTORY_DISCOUNT_PERCENTAGE = float(os.getenv("MIN_HISTORY_DISCOUNT_PERCENTAGE", "50.0"))
+# Bajas reales (contra el historial o el mercado) que no son error de precio pero sí se publican en el canal
+REAL_DROP_MIN_DISCOUNT = float(os.getenv("REAL_DROP_MIN_DISCOUNT", "30.0"))
+REAL_DROP_MIN_SAVINGS_CLP = float(os.getenv("REAL_DROP_MIN_SAVINGS_CLP", "20000"))
+# Comparación proactiva con otras tiendas: segundos entre consultas a SoloTodo (0 = solo catálogo propio)
+MARKET_CHECK_INTERVAL_SECONDS = float(os.getenv("MARKET_CHECK_INTERVAL_SECONDS", "10"))
 MIN_ABSOLUTE_SAVINGS_CLP = float(os.getenv("MIN_ABSOLUTE_SAVINGS_CLP", "30000.0"))   # Ahorro mínimo en pesos chilenos ($30.000)
 
 # Canal de ofertas comerciales (40%-64%): filtro de calidad antes de publicar
@@ -89,7 +96,7 @@ DISCORD_ENABLED = os.getenv("DISCORD_ENABLED", "true").lower() in ("true", "1", 
 DISCORD_WEBHOOK_URL = os.getenv("DISCORD_WEBHOOK_URL", "")
 
 # Intervalo del Escaneo Automático en Segundo Plano (en segundos)
-# 300s = cada 5 minutos: los agregadores actualizan cada ~40 min, escanear más seguido no agrega datos
+# 300s = cada 5 minutos: los agregadores actualizan cada varias horas, escanear más seguido no agrega datos
 SCAN_INTERVAL_SECONDS = int(os.getenv("SCAN_INTERVAL_SECONDS", "300"))
 AUTO_SCAN_ENABLED = os.getenv("AUTO_SCAN_ENABLED", "true").lower() in ("true", "1", "yes")
 USE_LIVE_SCRAPING = os.getenv("USE_LIVE_SCRAPING", "true").lower() in ("true", "1", "yes")
@@ -183,6 +190,14 @@ STORES = [
     {"id": "winpy", "name": "Winpy", "domain": "winpy.cl"},
     {"id": "spdigital", "name": "SP Digital", "domain": "spdigital.cl"},
     {"id": "santaisabel", "name": "Santa Isabel", "domain": "santaisabel.cl"},
+    {"id": "hites", "name": "Hites", "domain": "hites.com"},
+    {"id": "easy", "name": "Easy", "domain": "easy.cl"},
+    {"id": "tecnomas", "name": "Tecnomas", "domain": "tecnomas.cl"},
+    {"id": "sandos", "name": "Sandos", "domain": "sandos.cl"},
+    {"id": "pcexpress", "name": "PC Express", "domain": "tienda.pc-express.cl"},
+    {"id": "wei", "name": "Wei", "domain": "wei.cl"},
+    {"id": "ascparts", "name": "ASC Parts", "domain": "ascparts.cl"},
+    {"id": "myshop", "name": "MyShop", "domain": "myshop.cl"},
     {"id": "farmaciamapuche", "name": "Farmacia Mapuche", "domain": "farmaciamapuche.cl"},
     {"id": "rosen", "name": "Rosen", "domain": "rosen.cl"},
     {"id": "cannonhome", "name": "Cannon Home", "domain": "cannonhome.cl"},

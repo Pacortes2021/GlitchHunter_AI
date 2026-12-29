@@ -49,6 +49,14 @@
     winpy: { name: 'Winpy', color: CORE_STORE_COLORS.winpy },
     spdigital: { name: 'SP Digital', color: CORE_STORE_COLORS.spdigital },
     santaisabel: { name: 'Santa Isabel', color: CORE_STORE_COLORS.santaisabel },
+    hites: { name: 'Hites', color: '#0284c7' },
+    easy: { name: 'Easy', color: '#dc2626' },
+    tecnomas: { name: 'Tecnomas', color: '#6d28d9' },
+    sandos: { name: 'Sandos', color: '#b91c1c' },
+    pcexpress: { name: 'PC Express', color: '#1d4ed8' },
+    wei: { name: 'Wei', color: '#7e57c2' },
+    ascparts: { name: 'ASC Parts', color: '#0f766e' },
+    myshop: { name: 'MyShop', color: '#c2410c' },
     solotodo: { name: 'SoloTodo', color: CORE_STORE_COLORS.solotodo },
     bold: { name: 'Bold', color: '#0f172a' },
     buscalibrechile: { name: 'Buscalibre', color: '#ea580c' },
@@ -557,6 +565,7 @@
           <span class="savings">Ahorras ${formatCLP(d.savings)}</span>
         </div>
         ${priceNote}
+        ${post.price_lag_label ? `<div class="price-note">🕒 ${escapeHtml(post.price_lag_label)}</div>` : ''}
         ${marketHtml}
         ${tipsHtml}
       </div>

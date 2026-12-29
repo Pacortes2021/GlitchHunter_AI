@@ -16,6 +16,7 @@ Implementa:
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import sys
@@ -36,6 +37,11 @@ try:
     from glitchhunter_ai.core.models import ProductItem, SemanticClassificationResult
 except ImportError:
     from core.models import ProductItem, SemanticClassificationResult
+
+
+logger = logging.getLogger("GlitchHunter.SemanticFilter")
+
+DEFAULT_CLAUDE_MODEL = "claude-haiku-5-5"   # se puede cambiar con ANTHROPIC_FILTER_MODEL
 
 
 class SemanticGlitchFilter:
@@ -500,6 +506,37 @@ class SemanticGlitchFilter:
     # --------------------------------------------------------------------------
     # Soporte Opcional para LLM (Anthropic / Custom Callable / OpenAI)
     # --------------------------------------------------------------------------
+    @staticmethod
+    def _ask_claude(api_key: str, prompt: str, max_tokens: int) -> Optional[str]:
+        """Texto de la respuesta de Claude, o None si falla. Los fallos se registran: no deben pasar inadvertidos."""
+        try:
+            import anthropic
+        except ImportError:
+            logger.warning("🤖 [Claude] Falta el paquete 'anthropic': ejecuta pip install -r requirements.txt")
+            return None
+        model = os.getenv("ANTHROPIC_FILTER_MODEL") or DEFAULT_CLAUDE_MODEL
+        try:
+            client = anthropic.Anthropic(api_key=api_key, timeout=8.0, max_retries=1)
+            msg = client.messages.create(
+                model=model,
+                max_tokens=max_tokens,
+                thinking={"type": "disabled"},   # clasificación corta: sin razonamiento previo
+                messages=[{"role": "user", "content": prompt}],
+            )
+        except anthropic.APIStatusError as exc:
+            logger.warning("🤖 [Claude] La verificación con %s falló: HTTP %s (%s)", model, exc.status_code, type(exc).__name__)
+            return None
+        except anthropic.APIConnectionError as exc:
+            logger.warning("🤖 [Claude] Sin conexión o tiempo agotado: %s", type(exc).__name__)
+            return None
+        except Exception as exc:   # la verificación es opcional: nunca debe frenar una alerta
+            logger.warning("🤖 [Claude] Error inesperado: %s", type(exc).__name__)
+            return None
+        text = "".join(block.text for block in msg.content if block.type == "text")
+        if not text:
+            logger.warning("🤖 [Claude] Respuesta sin texto (stop_reason=%s)", msg.stop_reason)
+        return text or None
+
     def _try_llm_classification(
         self,
         title: str,
@@ -529,21 +566,13 @@ class SemanticGlitchFilter:
         # 1. Intento con Anthropic API si está la llave en el entorno
         anthropic_key = os.getenv("ANTHROPIC_API_KEY")
         if anthropic_key:
-            try:
-                import anthropic
-                client = anthropic.Anthropic(api_key=anthropic_key)
-                msg = client.messages.create(
-                    model="claude-3-5-haiku-latest",
-                    max_tokens=256,
-                    messages=[{"role": "user", "content": prompt}]
-                )
-                raw_text = msg.content[0].text
-                json_match = re.search(r'\{.*\}', raw_text, re.DOTALL)
-                if json_match:
-                    data = json.loads(json_match.group(0))
-                    return SemanticClassificationResult(**data)
-            except Exception:
-                pass
+            raw_text = self._ask_claude(anthropic_key, prompt, max_tokens=512)
+            json_match = re.search(r'\{.*\}', raw_text or "", re.DOTALL)
+            if json_match:
+                try:
+                    return SemanticClassificationResult(**json.loads(json_match.group(0)))
+                except ValueError as exc:
+                    logger.warning("🤖 [Claude] Respuesta con formato inesperado: %s", type(exc).__name__)
 
         # 2. Intento con Gemini API REST si está GEMINI_API_KEY en el entorno
         gemini_key = os.getenv("GEMINI_API_KEY")
@@ -622,20 +651,14 @@ class SemanticGlitchFilter:
                 parsed = None
 
         if parsed is None and anthropic_key:
-            try:
-                import anthropic
-                client = anthropic.Anthropic(api_key=anthropic_key)
-                msg = client.messages.create(
-                    model="claude-3-5-haiku-latest",
-                    max_tokens=160,
-                    messages=[{"role": "user", "content": prompt}],
-                )
-                m = re.search(r"\{.*\}", msg.content[0].text, re.DOTALL)
-                if m:
+            raw_text = self._ask_claude(anthropic_key, prompt, max_tokens=300)
+            m = re.search(r"\{.*\}", raw_text or "", re.DOTALL)
+            if m:
+                try:
                     data = json.loads(m.group(0))
                     parsed = {"approved": bool(data.get("approved", True)), "reason": str(data.get("reason") or "")[:160]}
-            except Exception:
-                parsed = None
+                except ValueError as exc:
+                    logger.warning("🤖 [Claude] Respuesta con formato inesperado: %s", type(exc).__name__)
 
         if parsed is not None:
             if len(self._llm_verdict_cache) >= 512:

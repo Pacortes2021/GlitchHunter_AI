@@ -593,7 +593,9 @@ def test_big_store_hot_lane_rotates_discount_sections():
 
     for _ in range(BIG_HOT_MAX_PAGES + 1):
         reader.fetch_hot("falabella")
-    fal_urls = [u for s, u, _, _ in seen if s == "falabella"]
+    cheapest_first = [u for _, u, _, _ in seen if "sortBy=" in u]
+    assert len(cheapest_first) == BIG_HOT_MAX_PAGES + 1 and "/Smart-TV?" in cheapest_first[0]
+    fal_urls = [u for s, u, _, _ in seen if s == "falabella" and "sortBy=" not in u]
     assert "f.range.derived.variant.discount=30%25" in fal_urls[0]
     assert fal_urls[1].endswith("&page=2")
     assert fal_urls[2].endswith(f"&page={BIG_HOT_MAX_PAGES}")

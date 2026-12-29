@@ -79,6 +79,17 @@ def _search_norm(text: Any) -> str:
     return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
 
 
+# Antigüedad mínima del historial para usarlo como precio base. Los errores duran minutos u horas: con 12 h,
+# un producto visto esta mañana a $500.000 y ahora a $50.000 no se detectaba.
+BASELINE_MIN_HOURS = 3
+
+
+def _best_price(data: Dict[str, Any]) -> float:
+    """Precio más bajo que se puede pagar (con tarjeta de la tienda si es menor): es el que guarda el historial."""
+    current, card = float(data["current_price"]), data.get("card_price")
+    return float(card) if card is not None and 0 < float(card) < current else current
+
+
 class PriceDatabase:
     """
     Gestor de base de datos SQLite persistente para catálogo, historial de precios
@@ -141,6 +152,15 @@ class PriceDatabase:
                 raise
             finally:
                 conn.close()
+
+    @staticmethod
+    def _begin_write(conn: sqlite3.Connection) -> None:
+        """
+        Toma el turno de escritura antes de leer. En modo WAL, leer y luego escribir falla con
+        "database is locked" (sin esperar) si otro hilo escribió entre medio.
+        """
+        if not conn.in_transaction:
+            conn.execute("BEGIN IMMEDIATE;")
 
     def init_db(self) -> None:
         """
@@ -554,12 +574,13 @@ class PriceDatabase:
             """, (prod_id,))
             last_record = cursor.fetchone()
 
+            best_price = _best_price({"current_price": current_price, "card_price": card_price})
             should_record = False
             if not last_record:
                 should_record = True
             else:
                 last_price = float(last_record["price"])
-                if abs(current_price - last_price) > 0.01:
+                if abs(best_price - last_price) > 0.01:
                     should_record = True
                 else:
                     try:
@@ -576,7 +597,7 @@ class PriceDatabase:
                 cursor.execute("""
                     INSERT INTO price_history (product_id, price, timestamp)
                     VALUES (?, ?, ?);
-                """, (prod_id, current_price, last_updated))
+                """, (prod_id, best_price, last_updated))
 
         return True
 
@@ -667,7 +688,7 @@ class PriceDatabase:
                     should_record = True
                 else:
                     last_price, last_ts = last_rec
-                    if abs(d["current_price"] - last_price) > 0.01:
+                    if abs(_best_price(d) - last_price) > 0.01:
                         should_record = True
                     else:
                         try:
@@ -678,7 +699,7 @@ class PriceDatabase:
                         except Exception:
                             pass
                 if should_record:
-                    history_rows.append((d["id"], d["current_price"], d["last_updated"]))
+                    history_rows.append((d["id"], _best_price(d), d["last_updated"]))
 
             if history_rows:
                 cursor.executemany("""
@@ -697,7 +718,7 @@ class PriceDatabase:
         común antes del CyberDay para inflar el % de descuento aparente).
 
         Para constituir un verdadero historial base de 30 días, los registros
-        deben tener profundidad temporal (ej. abarcar al menos 12 horas o múltiples días).
+        deben tener profundidad temporal (abarcar al menos BASELINE_MIN_HOURS).
         Soporta productos con precio estable continuo comparando la fecha de inserción
         con el último avistamiento.
         """
@@ -725,7 +746,7 @@ class PriceDatabase:
                 except Exception:
                     time_span_seconds = 86400.0
 
-                if time_span_seconds >= 3600 * 12:  # Al menos 12 horas de profundidad
+                if time_span_seconds >= 3600 * BASELINE_MIN_HOURS:
                     prices = [float(row["price"]) for row in rows if row["price"] is not None and row["price"] > 0]
                     if len(prices) >= 2:
                         return round(float(statistics.median(prices)), 2)
@@ -740,7 +761,7 @@ class PriceDatabase:
                         t_prod = str(prod_row["last_updated"])[:19]
                         dt_first = datetime.strptime(t_first, "%Y-%m-%d %H:%M:%S")
                         dt_prod = datetime.strptime(t_prod, "%Y-%m-%d %H:%M:%S")
-                        if abs((dt_prod - dt_first).total_seconds()) >= 3600 * 12:
+                        if abs((dt_prod - dt_first).total_seconds()) >= 3600 * BASELINE_MIN_HOURS:
                             p_val = float(rows[0]["price"])
                             if p_val > 0:
                                 return round(p_val, 2)
@@ -832,6 +853,7 @@ class PriceDatabase:
         product: Union[ProductItem, Dict[str, Any]],
         verdict: Union[GlitchVerdict, Dict[str, Any]],
         alert_id: str,
+        needs_dispatch: bool = True,
     ) -> tuple[bool, str]:
         """
         Registrador y Revisor Continuo de Estado de Ofertas (Motor de Excelencia).
@@ -842,6 +864,10 @@ class PriceDatabase:
           y retorna (False, "ALREADY_ACTIVE") -> CERO NOTIFICACIONES, CERO SPAM.
         - Si el precio baja significativamente más: actualiza y retorna (True, "PRICE_DROP").
         - Si la tienda corrigió el error: marca status='CORRECTED' y retorna (False, "CORRECTED").
+
+        `needs_dispatch` indica si esta lectura debe avisar por push. Un despacho pendiente solo se
+        reintenta cuando es True: una oferta sin evidencia (que nunca se envía al celular) no vuelve a
+        alertar en cada lectura, pero sí avisa una vez si más adelante se verifica.
         """
         prod_data = self._extract_product_dict(product)
         prod_id = str(prod_data["id"])
@@ -892,6 +918,7 @@ class PriceDatabase:
 
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            self._begin_write(conn)
             cursor.execute("""
                 SELECT product_id, glitch_price, normal_price, status, alert_dispatched
                 FROM tracked_deals
@@ -976,7 +1003,7 @@ class PriceDatabase:
 
             # 3. CASO REINTENTO DE DESPACHO PENDIENTE O FALLIDO:
             # Si el deal está activo pero el despacho anterior no se confirmó, reintentar alertar
-            if alert_dispatched == 0:
+            if alert_dispatched == 0 and needs_dispatch:
                 cursor.execute("""
                     UPDATE tracked_deals
                     SET last_seen_at = ?, glitch_price = ?, card_price = ?, status = 'ACTIVE'
@@ -1404,6 +1431,7 @@ class PriceDatabase:
         title_key = f"{store_id}|{title_norm}" if title_norm else None
         with self.get_connection() as conn:
             cursor = conn.cursor()
+            self._begin_write(conn)
             cursor.execute(
                 "SELECT MIN(best_price) AS min_price FROM offer_feed WHERE product_id = ? "
                 "OR (url_key IS NOT NULL AND url_key = ?) OR (title_key IS NOT NULL AND title_key = ?);",
@@ -1696,6 +1724,19 @@ class PriceDatabase:
             return results
 
     _BEST_SQL = "(CASE WHEN p.card_price > 0 AND p.card_price < p.current_price THEN p.card_price ELSE p.current_price END)"
+
+    def outdated_ids(self, products: Sequence[ProductItem]) -> set:
+        """IDs cuya lectura es más antigua que la guardada (p. ej. SoloTodo tras una lectura directa)."""
+        seen_at = {p.id: self._normalize_utc_timestamp(p.timestamp) for p in products}
+        ids, outdated = list(seen_at), set()
+        with self.get_connection() as conn:
+            for i in range(0, len(ids), 500):
+                chunk = ids[i:i + 500]
+                rows = conn.execute(
+                    f"SELECT id, last_updated FROM products WHERE id IN ({','.join('?' * len(chunk))})", chunk,
+                ).fetchall()
+                outdated.update(r[0] for r in rows if str(r[1] or "")[:19] > seen_at[r[0]])
+        return outdated
 
     def get_best_prices(self, product_ids: List[str]) -> Dict[str, float]:
         """Mejor precio guardado (tarjeta o normal) de cada producto ya conocido."""

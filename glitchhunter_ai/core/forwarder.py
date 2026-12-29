@@ -69,6 +69,7 @@ class Forwarder:
         self.sent = 0
         self.dropped = 0
         self._failing_since: Optional[float] = None
+        self._auth_rejected = False   # el servidor rechaza la clave (401/403)
         if self.queue_dir is not None:
             self._load_queue()
 
@@ -220,9 +221,21 @@ class Forwarder:
             if self._failing_since is not None:
                 logger.info("🔗 [Reenvío] Conexión con el servidor recuperada (%d lectura(s) en espera).", self.pending())
                 self._failing_since = None
+            self._auth_rejected = False
             return True
-        if code in (400, 401, 403, 413, 422):
-            # El servidor rechaza esta lectura (clave inválida, formato): reintentarla no sirve
+        if code in (401, 403):
+            # El problema es la clave, no la lectura: se conserva la cola hasta que se corrija
+            if not self._auth_rejected:
+                self._auth_rejected = True
+                logger.error(
+                    "🔑 [Reenvío] El servidor rechazó la clave (HTTP %s). Las lecturas quedan en espera: revisa que "
+                    "FORWARD_API_KEY sea igual a la API_AUTH_KEY del servidor y reinicia este radar.", code,
+                )
+            if self._failing_since is None:
+                self._failing_since = time.monotonic()
+            return False
+        if code in (400, 413, 422):
+            # El servidor rechaza el contenido de esta lectura (formato, tamaño): reintentarla no sirve
             cleared = self._drop_sent_entries(batch_entries)
             self.dropped += cleared
             logger.warning("⚠️ [Reenvío] El servidor rechazó la lectura de %s (HTTP %s).", store_id, code)

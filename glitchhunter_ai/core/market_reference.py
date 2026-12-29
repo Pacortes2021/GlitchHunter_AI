@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import logging
 import statistics
+import threading
 import time
 import urllib.parse
 from dataclasses import dataclass
@@ -64,16 +65,23 @@ except Exception:
 
 SOLOTODO_STORE_IDS: Dict[str, List[str]] = {
     "falabella": ["9", "8147"],
-    "ripley": ["18"],
-    "paris": ["11"],
-    "lider": ["43"],
+    "ripley": ["18", "8510"],
+    "paris": ["11", "8148"],
+    "lider": ["43", "8642", "3956"],
     "mercadolibre": ["260"],
     "pcfactory": ["12"],
-    "spdigital": ["5"],
-    "winpy": ["16"],
-    "hites": ["21"],
-    "abc": ["22", "19"],
-    "hp": ["278"],
+    "spdigital": ["86"],
+    "winpy": ["45"],
+    "hites": ["87"],
+    "easy": ["88"],
+    "tecnomas": ["3165"],
+    "sandos": ["2768"],
+    "pcexpress": ["34"],
+    "wei": ["14"],
+    "ascparts": ["9038"],
+    "myshop": ["5144"],
+    "abc": ["8015", "30", "5"],
+    "hp": ["27"],
 }
 
 NEW_CONDITION = "https://schema.org/NewCondition"
@@ -115,6 +123,11 @@ class MarketReferenceService:
         self.cache_ttl_hours = cache_ttl_hours
         self.client = default_stealth_client
         self._solotodo_blocked_until: float = 0.0
+        # Varios lectores pueden consultar a la vez: SoloTodo recibe una consulta por turno
+        self._query_lock = threading.Lock()
+        # Comparación proactiva: modelos sin referencia (no se reintentan por un rato) y ritmo de consultas
+        self._no_reference_until: Dict[str, float] = {}
+        self._next_proactive_query: float = 0.0
 
     def get_market_reference(
         self,
@@ -145,7 +158,8 @@ class MarketReferenceService:
 
         # 3. Consultar SoloTodo API con timeout acotado
         t0 = time.perf_counter()
-        solotodo_data = self._query_solotodo(model_code, exclude_store_id)
+        with self._query_lock:
+            solotodo_data = self._query_solotodo(model_code, exclude_store_id)
         elapsed = (time.perf_counter() - t0) * 1000.0
 
         if solotodo_data and solotodo_data.get("stores_count", 0) >= 2:
@@ -191,6 +205,57 @@ class MarketReferenceService:
                 return self._build_result(product, local_data, model_code)
 
         return None
+
+    def get_proactive_reference(
+        self,
+        product: ProductItem,
+        db: Any,
+        query_interval: float = 10.0,
+        retry_seconds: float = 1800.0,
+    ) -> Optional[MarketReferenceResult]:
+        """
+        Referencia de mercado para un producto que NO parece sospechoso por su precio tachado.
+        Primero la caché y nuestro propio catálogo; a SoloTodo va, como máximo, una consulta cada
+        `query_interval` segundos (0 = nunca). La referencia queda en caché: si después el precio de ese
+        producto se desploma, se detecta en la misma lectura.
+        """
+        model_code = extract_model_code(product.title)
+        if not model_code:
+            return None
+        cache_key = f"mkt_ref:{normalize_model_code(model_code)}:{product.store_id.lower()}"
+        cached = db.get_cached_market_reference(cache_key)
+        if cached:
+            return self._build_result(product, cached, model_code)
+
+        now = time.monotonic()
+        if now < self._no_reference_until.get(cache_key, 0.0):
+            return None
+        with self._query_lock:
+            may_query = query_interval > 0 and now >= self._next_proactive_query and now >= self._solotodo_blocked_until
+            if may_query:
+                self._next_proactive_query = now + query_interval
+        data, method = None, "model_code"
+        if may_query:
+            with self._query_lock:
+                data, method = self._query_solotodo(model_code, product.store_id), "solotodo"
+        if not data:
+            data, method = db.find_local_cross_store_reference(model_code, product.store_id), "model_code"
+        if not data or data.get("stores_count", 0) < 2:
+            # Sin turno para SoloTodo se vuelve a intentar pronto; si ya se consultó, más tarde
+            if len(self._no_reference_until) > 20000:
+                self._no_reference_until.clear()
+            self._no_reference_until[cache_key] = now + (retry_seconds if may_query else min(300.0, retry_seconds))
+            return None
+        db.save_cached_market_reference(
+            cache_key=cache_key,
+            median_price=data["median_price"],
+            median_normal_price=data.get("median_normal_price"),
+            stores_count=data["stores_count"],
+            match_method=method,
+            matched_model=model_code,
+            ttl_hours=self.cache_ttl_hours if method == "solotodo" else 2.0,
+        )
+        return self._build_result(product, {**data, "match_method": method}, model_code)
 
     def _query_solotodo(self, model_code: str, exclude_store_id: str) -> Optional[Dict[str, Any]]:
         """Consulta la API pública de SoloTodo buscando el producto y sus entidades por tienda."""
