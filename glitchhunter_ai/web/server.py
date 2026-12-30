@@ -731,6 +731,41 @@ async def get_deals(
 STORE_NAMES: Dict[str, str] = {s["id"]: s["name"] for s in STORES}
 
 
+def _before_source(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[str, Any]) -> str:
+    """De dónde sale el precio "antes" guardado: lo declara la "tienda", es el "habitual" o el de "otras_tiendas"."""
+    before, b30 = float(product.get("normal_price") or 0), float(verdict.get("baseline_30d") or 0)
+    source = str(verdict.get("evidence_source") or "")
+    if b30 > 0 and abs(before - b30) <= b30 * 0.02:
+        return "habitual"
+    if post.get("kind") == "deal" and source in ("historial_30d", "mercado"):
+        return "habitual" if source == "historial_30d" else "otras_tiendas"
+    return "tienda"
+
+
+def _real_discount(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """
+    Rebaja contra el precio habitual que vimos antes de publicar (None sin historial suficiente). `store_*` es lo
+    que declara la tienda, solo si difiere: en las bajas contra historial el "antes" guardado ya es el habitual.
+    """
+    ref, best = post.get("real_reference"), float(post.get("best_price") or 0)
+    if not ref or best <= 0:
+        return None
+    price = float(ref["price"])
+    store_before = float(product.get("normal_price") or 0)
+    differs = (
+        store_before > best and abs(store_before - price) > price * 0.02
+        and _before_source(post, product, verdict) == "tienda"
+    )
+    return {
+        "reference": price,
+        "days": ref["days"],
+        "discount_pct": round(max(0.0, (price - best) / price * 100.0), 2),
+        "savings_clp": max(0.0, price - best),
+        "store_before": store_before if differs else None,
+        "store_discount_pct": round((store_before - best) / store_before * 100.0, 2) if differs else None,
+    }
+
+
 def format_feed_post(
     post: Dict[str, Any],
     watchlist_entries: Optional[List[Dict[str, Any]]] = None,
@@ -796,8 +831,18 @@ def format_feed_post(
         verdict["is_missing_zero"] = False
     if not verdict.get("evidence_label") and card.get("market_median_price") and int(card.get("market_stores_count") or 0) >= 2:
         verdict["evidence_label"] = f"Más barato que {int(card['market_stores_count'])} tiendas"
+    card["before_source"] = _before_source(post, product, verdict)
+    card["real_discount"] = _real_discount(post, product, verdict)
+    if card["real_discount"]:
+        real = card["real_discount"]
+        verdict["baseline_30d"] = real["reference"]
+        verdict["verified_drop"] = real["discount_pct"] >= 8
+        if real["reference"] < best_val * 5:
+            verdict["is_missing_zero"] = False
+        discount = real["discount_pct"]
+    else:
+        discount = verdict.get("discount_percentage", post.get("discount_pct"))
     card["verdict"] = verdict
-    discount = verdict.get("discount_percentage", post.get("discount_pct"))
     card["risk_tier"] = risk_tier(discount)
     card["odd_price"] = is_odd_price(post.get("best_price"), post.get("store_id"))
     card["status"] = post.get("status") or "active"
@@ -844,6 +889,7 @@ async def get_feed(
             diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list and not verified_only),
         )
         wl_entries = db.get_watchlist_entries()
+        db.attach_real_references(posts)
         cards = [format_feed_post(p, watchlist_entries=wl_entries) for p in posts]
         if verified_only:
             cards = [
@@ -974,6 +1020,7 @@ async def get_best_history(
         all_cards: List[Dict[str, Any]] = []
         result = []
         for r in rows:
+            db.attach_real_references(r["posts"])
             day_cards = [_best_card(p, i + 1, watchlist_entries=wl_entries) for i, p in enumerate(r["posts"])]
             all_cards.extend(day_cards)
             result.append({"day": r["day"], "posts": day_cards})
