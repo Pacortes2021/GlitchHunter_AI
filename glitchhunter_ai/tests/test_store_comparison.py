@@ -106,3 +106,24 @@ def test_invalid_content_encoding_goes_straight_to_requests(monkeypatch):
     for _ in range(3):
         assert client.get("https://www.tienda.cl/a").status_code == 200
     assert calls == {"curl": 1, "std": 3}
+
+
+def test_big_catalogs_use_the_model_index(db, monkeypatch):
+    from glitchhunter_ai.core import database
+
+    for pid, store, price in (("a", "paris", 899990), ("b", "hites", 949990), ("c", "ripley", 929990)):
+        _add(db, pid, store, 'Smart TV Samsung 85" U8000H', price)
+    _add(db, "d", "abc", "Taladro sin modelo", 1000)
+    title = 'Smart TV Samsung 85" U8000H'
+    direct = db.find_local_cross_store_reference("U8000H", "ripley", title=title)
+    monkeypatch.setattr(database, "MODEL_INDEX_MIN_PRODUCTS", 1)
+    assert db.find_local_cross_store_reference("U8000H", "ripley", title=title) == direct
+    assert set(db._model_index) == {"u8000h"} and len(db._model_index["u8000h"]) == 3
+    # El índice solo guarda qué productos mirar: el precio se lee siempre de la base
+    _add(db, "a", "paris", title, 799990)
+    assert db.find_local_cross_store_reference("U8000H", "ripley", title=title)["median_price"] < direct["median_price"]
+    assert db.find_local_cross_store_reference("ZZ9999X", "ripley") is None
+    # Mientras otro hilo arma el primer índice no se espera: queda sin referencia
+    db._model_index = None
+    with db._model_index_lock:
+        assert db.find_local_cross_store_reference("U8000H", "ripley", title=title) is None
