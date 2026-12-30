@@ -335,3 +335,55 @@ def test_big_card_savings_over_internet_price_reach_the_channel(tmp_path):
     db.upsert_products_batch([big, small, other])
     pipeline.publish_new_deals()
     assert [post["product_id"] for post in db.get_feed(limit=100)] == [big.id]
+
+
+# --- Ofertas de las tiendas chicas ----------------------------------------------------------------
+
+def test_magento_sale_pages_rotate_and_an_empty_sale_is_not_a_block():
+    from glitchhunter_ai.scrapers.direct_reader import HOT_LANE_STORES, MAGENTO_NO_LIMIT_STORES, MAGENTO_PLAIN_URL_STORES
+
+    assert {"guess", "ripcurl", "marmot", "hites"} <= set(HOT_LANE_STORES)
+    assert not MAGENTO_NO_LIMIT_STORES & MAGENTO_PLAIN_URL_STORES
+    tile = ('<li class="product-item"><a class="product-item-link" href="https://ripcurl.cl/{0}.html">Polera {0}</a>'
+            '<span data-price-type="finalPrice" data-price-amount="9990"></span></li>')
+    pages = {"https://ripcurl.cl/sale.html": tile.format("a"), "https://ripcurl.cl/sale.html?p=2": tile.format("b")}
+    client, urls = MagicMock(), []
+
+    def get(url, **_kwargs):
+        urls.append(url)
+        return MagicMock(status_code=200, text=pages.get(url, "<html><body>Sin resultados</body></html>"))
+
+    client.get.side_effect = get
+    reader = DirectStoreReader(client=client)
+    found = [[p.title for p in reader.fetch_hot("ripcurl")] for _ in range(4)]
+    assert found == [["Polera a"], ["Polera b"], [], ["Polera a"]]
+    assert urls[2].endswith("?p=3") and not reader.backoff.is_paused("ripcurl")
+    assert not any("product_list_limit" in u for u in urls)
+
+
+def test_vtex_goes_further_only_while_big_discounts_abound():
+    reader, offsets = DirectStoreReader(client=MagicMock()), []
+
+    def query(_store, params):
+        offset = params["_from"]
+        offsets.append(offset)
+        price = 500.0 if offset < 300 else 900.0
+        return [_offer(offset + i, None, price, 1000.0, store="reebok") for i in range(50)], 600
+
+    reader._vtex_query = query
+    for _ in range(11):
+        reader.fetch_hot("reebok")
+    assert offsets == [0, 50, 100, 150, 200, 0, 250, 50, 300, 100, 200]
+
+
+def test_stores_that_exclude_automatic_reading_are_disabled():
+    from glitchhunter_ai.scrapers.direct_reader import DIRECT_STORES
+
+    excluded = {"converse", "coliseum", "oster", "dimarsa", "construplaza", "dimarine", "maxservice", "ventus",
+                "coleman", "hm", "ferouch", "treck", "newman", "swarovski"}
+    assert not excluded & set(DIRECT_STORES)
+    reader = DirectStoreReader(client=MagicMock())
+    for store in excluded:   # p. ej. guardada en una configuración anterior
+        assert reader.fetch_hot(store) == [] and reader.fetch_deep(store) == [] and reader.search(store, "tv") == []
+        assert reader.fetch_product(store, "https://www.oster.cl/licuadora/p") is None
+    reader.client.get.assert_not_called()

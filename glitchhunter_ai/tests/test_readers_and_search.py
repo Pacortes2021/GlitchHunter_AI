@@ -112,11 +112,11 @@ def test_vtex_hot_and_deep_lanes_are_separate():
 
 def test_magento_hot_lane_only_for_sale_sections():
     assert magento_has_sale_section("dbs") and magento_has_sale_section("weplay")
-    assert not magento_has_sale_section("thenorthface")
-    assert "dbs" in HOT_LANE_STORES and "thenorthface" not in HOT_LANE_STORES and "sony" in HOT_LANE_STORES
+    assert not magento_has_sale_section("stoked")
+    assert "dbs" in HOT_LANE_STORES and "stoked" not in HOT_LANE_STORES and "sony" in HOT_LANE_STORES
     client = MagicMock()
     reader = DirectStoreReader(client=client, backoff=StoreBackoff(clock=_Clock()))
-    assert reader.fetch_hot("thenorthface") == []
+    assert reader.fetch_hot("stoked") == []
     client.get.assert_not_called()
 
 
@@ -261,13 +261,13 @@ def test_search_without_results_does_not_pause_store():
     client = MagicMock()
     reader = DirectStoreReader(client=client, backoff=StoreBackoff(clock=_Clock()))
     client.get.return_value = page("<html><p>Tu búsqueda no obtuvo resultados.</p></html>")
-    assert reader.search("gap", "freidora") == []
+    assert reader.search("weplay", "freidora") == []
     assert reader.search("falabella", "zzzz") == []
-    assert not reader.backoff.is_paused("gap") and not reader.backoff.is_paused("falabella")
+    assert not reader.backoff.is_paused("weplay") and not reader.backoff.is_paused("falabella")
     # Una verificación anti-bot o un 403 sí pausan la tienda
     client.get.return_value = page("<html>Please complete the captcha</html>")
-    reader.search("gap", "freidora")
-    assert reader.backoff.is_paused("gap")
+    reader.search("weplay", "freidora")
+    assert reader.backoff.is_paused("weplay")
     client.get.return_value = page("", status=403)
     reader.search("falabella", "tv")
     assert reader.backoff.is_paused("falabella")
@@ -473,7 +473,7 @@ def test_vtex_hot_lane_rotates_offsets_when_full_page():
     for _ in range(5):
         items = reader.fetch_hot("sony")
         assert len(items) == 50
-    assert offsets == [0, 50, 100, 150, 0]
+    assert offsets == [0, 50, 100, 150, 200]   # siguen los descuentos grandes: continúa más atrás
 
 
 def test_continuous_reader_batches_large_watchlist(tmp_path):

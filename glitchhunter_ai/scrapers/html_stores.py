@@ -263,7 +263,7 @@ def _myshop_product(soup: Any) -> Dict[str, Any]:
 
 HTML_STORES: Dict[str, HtmlStore] = {
     "hites": HtmlStore(
-        "Hites", "https://www.hites.com", "tecnologia", None,
+        "Hites", "https://www.hites.com", "tecnologia", "/muebles/outlet-hogar/",
         ("/tecnologia/", "/celulares/", "/electro-hogar/", "/muebles/", "/muebles/outlet-hogar/"),
         "{sep}sz=36&start={n}", 0, 36, _hites_listing, _hites_product),
     "easy": HtmlStore(
