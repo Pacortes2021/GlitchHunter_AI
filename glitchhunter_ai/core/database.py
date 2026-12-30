@@ -2068,15 +2068,17 @@ class PriceDatabase:
         model_code: str,
         exclude_store_id: str,
         max_age_hours: float = 48.0,
+        title: Optional[str] = None,
     ) -> Optional[Dict[str, Any]]:
         """
         Busca en la tabla local de productos otras tiendas que tengan el mismo modelo.
         Excluye la tienda actual y exige al menos 2 tiendas distintas con stock.
         Solo considera precios vistos en las últimas `max_age_hours` y omite SoloTodo,
         cuyos precios ya provienen de otros retailers y se contarían dos veces.
+        Con `title` descarta además las variantes de otro tamaño o capacidad, repuestos y servicios.
         """
         import statistics
-        from glitchhunter_ai.core.model_extractor import normalize_model_code, extract_model_code
+        from glitchhunter_ai.core.model_extractor import comparable_products, extract_model_code, normalize_model_code
 
         target = normalize_model_code(model_code)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).strftime("%Y-%m-%d %H:%M:%S")
@@ -2099,6 +2101,8 @@ class PriceDatabase:
                 row_code = extract_model_code(r["title"])
                 if not row_code or normalize_model_code(row_code) != target:
                     continue
+                if title and not comparable_products(title, r["title"]):
+                    continue
                 sid = r["store_id"]
                 cur_p = float(r["current_price"])
                 card_raw = r["card_price"]
@@ -2111,10 +2115,14 @@ class PriceDatabase:
                 return None
 
             offers = [v["offer"] for v in store_prices.values()]
+            if len(offers) == 2 and max(offers) > 2 * min(offers):
+                return None   # dos precios tan distintos no describen un mismo producto
             normals = [v["normal"] for v in store_prices.values()]
 
+            from glitchhunter_ai.core.market_reference import reference_price
+
             return {
-                "median_price": statistics.median(offers),
+                "median_price": reference_price(offers),
                 "median_normal_price": statistics.median(normals) if normals else None,
                 "stores_count": len(store_prices),
                 "sample_stores": list(store_prices.keys()),

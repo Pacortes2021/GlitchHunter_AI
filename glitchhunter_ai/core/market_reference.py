@@ -15,7 +15,12 @@ import urllib.parse
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional
 
-from glitchhunter_ai.core.model_extractor import extract_model_code, normalize_model_code
+from glitchhunter_ai.core.model_extractor import (
+    comparable_products,
+    extract_model_code,
+    normalize_model_code,
+    specs_key,
+)
 from glitchhunter_ai.core.models import ProductItem
 from glitchhunter_ai.scrapers.stealth_client import default_stealth_client
 
@@ -91,6 +96,23 @@ NEW_CONDITION = "https://schema.org/NewCondition"
 CLP_CURRENCY_ID = 1
 
 
+# La referencia no se aleja más de esto de la otra tienda más barata
+MAX_OVER_CHEAPEST = 1.25
+
+
+def reference_price(offers: List[float]) -> float:
+    """
+    Mediana de las otras tiendas, con tope sobre la más barata: si alguien ya lo vende a $59.590, un precio de
+    $53.900 no es un error aunque las demás pidan $170.000.
+    """
+    return min(statistics.median(offers), min(offers) * MAX_OVER_CHEAPEST)
+
+
+def reference_cache_key(title: str, model_code: str, store_id: str) -> str:
+    """Una referencia por modelo, variante (tamaño, capacidad) y tienda evaluada, que queda fuera del cálculo."""
+    return f"mkt_ref:{normalize_model_code(model_code)}:{specs_key(title)}:{store_id.lower()}"
+
+
 def _domain_matches(url: str, domains: List[str]) -> bool:
     """True si el host de la URL es uno de los dominios (o un subdominio de ellos)."""
     host = (urllib.parse.urlparse(url).hostname or "").lower()
@@ -147,7 +169,7 @@ class MarketReferenceService:
             return None
 
         # La mediana se calcula excluyendo la tienda evaluada, así que la caché es por (modelo, tienda)
-        cache_key = f"mkt_ref:{normalize_model_code(model_code)}:{exclude_store_id.lower()}"
+        cache_key = reference_cache_key(product.title, model_code, exclude_store_id)
 
         # 2. Consultar caché local de base de datos (TTL 8 horas)
         if db:
@@ -159,7 +181,7 @@ class MarketReferenceService:
         # 3. Consultar SoloTodo API con timeout acotado
         t0 = time.perf_counter()
         with self._query_lock:
-            solotodo_data = self._query_solotodo(model_code, exclude_store_id)
+            solotodo_data = self._query_solotodo(model_code, exclude_store_id, product.title)
         elapsed = (time.perf_counter() - t0) * 1000.0
 
         if solotodo_data and solotodo_data.get("stores_count", 0) >= 2:
@@ -184,7 +206,7 @@ class MarketReferenceService:
 
         # 4. Fallback a catálogo local cruzado de las otras tiendas
         if db:
-            local_data = db.find_local_cross_store_reference(model_code, exclude_store_id)
+            local_data = db.find_local_cross_store_reference(model_code, exclude_store_id, title=product.title)
             if local_data and local_data.get("stores_count", 0) >= 2:
                 local_data["match_method"] = "model_code"
                 local_data["matched_model"] = model_code
@@ -222,7 +244,7 @@ class MarketReferenceService:
         model_code = extract_model_code(product.title)
         if not model_code:
             return None
-        cache_key = f"mkt_ref:{normalize_model_code(model_code)}:{product.store_id.lower()}"
+        cache_key = reference_cache_key(product.title, model_code, product.store_id)
         cached = db.get_cached_market_reference(cache_key)
         if cached:
             return self._build_result(product, cached, model_code)
@@ -237,9 +259,10 @@ class MarketReferenceService:
         data, method = None, "model_code"
         if may_query:
             with self._query_lock:
-                data, method = self._query_solotodo(model_code, product.store_id), "solotodo"
+                data, method = self._query_solotodo(model_code, product.store_id, product.title), "solotodo"
         if not data:
-            data, method = db.find_local_cross_store_reference(model_code, product.store_id), "model_code"
+            data, method = db.find_local_cross_store_reference(
+                model_code, product.store_id, title=product.title), "model_code"
         if not data or data.get("stores_count", 0) < 2:
             # Sin turno para SoloTodo se vuelve a intentar pronto; si ya se consultó, más tarde
             if len(self._no_reference_until) > 20000:
@@ -257,7 +280,7 @@ class MarketReferenceService:
         )
         return self._build_result(product, {**data, "match_method": method}, model_code)
 
-    def _query_solotodo(self, model_code: str, exclude_store_id: str) -> Optional[Dict[str, Any]]:
+    def _query_solotodo(self, model_code: str, exclude_store_id: str, title: str = "") -> Optional[Dict[str, Any]]:
         """Consulta la API pública de SoloTodo buscando el producto y sus entidades por tienda."""
         if time.monotonic() < self._solotodo_blocked_until:
             return None
@@ -283,7 +306,8 @@ class MarketReferenceService:
                 entries = r.get("product_entries", [])
                 if entries:
                     prod = entries[0].get("product", {})
-                    if target and target in normalize_model_code(prod.get("name", "")):
+                    name = prod.get("name", "")
+                    if target and target in normalize_model_code(name) and (not title or comparable_products(title, name)):
                         prod_id = prod.get("id")
                         break
 
@@ -344,7 +368,7 @@ class MarketReferenceService:
             normals = [v["normal"] for v in store_prices.values()]
 
             return {
-                "median_price": statistics.median(offers),
+                "median_price": reference_price(offers),
                 "median_normal_price": statistics.median(normals) if normals else None,
                 "stores_count": len(store_prices),
                 "sample_stores": list(store_prices.keys()),
