@@ -298,12 +298,7 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
         ("audio", "/falabella-cl/category/cat2005/Audio?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("smartwatch", "/falabella-cl/category/cat4290063/SmartWatch?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("linea_blanca", "/falabella-cl/category/cat3205/Refrigeradores?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("electrodomesticos", "/falabella-cl/category/cat2034/Electrodomesticos-Cocina?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("monitores", "/falabella-cl/category/cat2062/Monitores?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/falabella-cl/category/cat1005/Dormitorio?f.range.derived.variant.discount=50%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/falabella-cl/category/cat1008/Muebles?f.range.derived.variant.discount=50%25+dcto+y+m%C3%A1s"),
-        ("vestuario", "/falabella-cl/category/cat2083/Zapatillas?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
-        ("deportes", "/falabella-cl/category/cat2036/Fitness?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
     ),
     "ripley": (
         ("tecnologia", "/outlet/tecno"),
@@ -342,9 +337,6 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
     "sodimac": (
         ("televisores", "/sodimac-cl/lista/cat7190148/Smart-TV?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("audio", "/sodimac-cl/lista/cat2005/Audio?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("electrodomesticos", "/sodimac-cl/lista/cat2034/Electrodomesticos-Cocina?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat1008/Muebles?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat1005/Dormitorio?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
         ("hogar", "/sodimac-cl/lista/cat01/Cocina-y-Bano?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
         ("hogar", "/sodimac-cl/lista/cat2079/Parrillas-y-accesorios?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
     ),
@@ -368,10 +360,7 @@ CHEAPEST_FIRST_SECTIONS: Dict[str, tuple] = {
         ("linea_blanca", f"/falabella-cl/category/cat3205/Refrigeradores?{_FALABELLA_1P}{_FALABELLA_ASC}"),
         ("monitores", f"/falabella-cl/category/cat2062/Monitores?{_FALABELLA_1P}{_FALABELLA_ASC}"),
     ),
-    "sodimac": (
-        ("televisores", f"/sodimac-cl/lista/cat7190148/Smart-TV?{_FALABELLA_ASC}"),
-        ("linea_blanca", f"/sodimac-cl/lista/cat3205/Refrigeradores?{_FALABELLA_ASC}"),
-    ),
+    # Sodimac no: su robots.txt excluye las páginas con sortBy
     # Paris: grupos de su catálogo
     "paris": (
         ("televisores", "elcTvPulgadas"),
@@ -379,6 +368,43 @@ CHEAPEST_FIRST_SECTIONS: Dict[str, tuple] = {
         ("smartphones", "tecCelSmartphones"),
     ),
 }
+
+# Mayores descuentos de departamentos completos. Falabella y Sodimac no ordenan por descuento, pero sí filtran
+# por tramo. Falabella parte por los más caros (mayor ahorro), de la tienda y marcas oficiales; de los vendedores
+# externos solo se leen los descuentos extremos de tecnología y electro. En Sodimac, solo lo que vende Sodimac:
+# lo de terceros es el mismo catálogo de Falabella. (categoría, ruta, páginas)
+def _discount_filter(pct: int) -> str:
+    return f"f.range.derived.variant.discount={pct}%25+dcto+y+m%C3%A1s"
+
+
+_FALABELLA_DESC = "&sortBy=derived.price.search%2Cdesc"
+_FAL = "/falabella-cl/category/"
+_SOD = "/sodimac-cl/lista/"
+_FALABELLA_OWN = "f.derived.variant.sellerId=FALABELLA&"
+_SODIMAC_1P = "f.derived.variant.sellerId=SODIMAC&"
+TOP_DISCOUNT_SECTIONS: Dict[str, tuple] = {
+    "falabella": (
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_discount_filter(70)}{_FALABELLA_DESC}", 5),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_discount_filter(70)}{_FALABELLA_DESC}", 2),
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 1),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 1),
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_FALABELLA_1P}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_FALABELLA_1P}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("deportes", f"{_FAL}cat2036/Fitness?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 2),
+        ("hogar", f"{_FAL}cat1008/Muebles?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("hogar", f"{_FAL}cat1005/Dormitorio?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("vestuario", f"{_FAL}cat2083/Zapatillas?{_FALABELLA_1P}{_discount_filter(60)}{_FALABELLA_DESC}", 2),
+    ),
+    "sodimac": (
+        ("tecnologia", f"{_SOD}cat7090034/Tecnologia?{_SODIMAC_1P}{_discount_filter(30)}", 1),
+        ("electrodomesticos", f"{_SOD}cat16510006/Electrohogar?{_SODIMAC_1P}{_discount_filter(30)}", 7),
+        ("herramientas", f"{_SOD}cat18320014/Herramientas-electricas-e-inalambricas?{_SODIMAC_1P}{_discount_filter(30)}", 2),
+        ("hogar", f"{_SOD}CATG10503/Terrazas?{_SODIMAC_1P}{_discount_filter(30)}", 4),
+        ("hogar", f"{_SOD}cat1008/Muebles?{_SODIMAC_1P}{_discount_filter(50)}", 5),
+        ("hogar", f"{_SOD}cat1005/Dormitorio?{_SODIMAC_1P}{_discount_filter(50)}", 7),
+    ),
+}
+LISTING_FULL_PAGE = 40   # con menos productos es la última página de la sección
 
 PARIS_CNSTRC_BASE = "https://ac.cnstrc.com/browse/group_id"
 PARIS_CNSTRC_KEY = "key_8pjkPsSkEsJHKgxR"
@@ -685,7 +711,7 @@ def parse_falabella_listing(html: str, category_hint: str = "tecnologia") -> Lis
         url = raw.get("url") or ""
         pid = canonical_product_id("falabella", url)
         current, normal, card = _falabella_prices(raw.get("prices"))
-        if not title or not pid or current <= 0:
+        if not title or not pid or current <= 0 or title.lower().startswith("no vendible"):
             continue
         media = raw.get("mediaUrls") or []
         brand = str(raw.get("brand") or "").strip() or None
@@ -1549,6 +1575,8 @@ class DirectStoreReader:
         self._vtex_hot_cursor: Dict[str, int] = {}
         self._big_hot_cursor: Dict[str, tuple] = {}
         self._cheapest_cursor: Dict[str, int] = {}
+        self._top_cursor: Dict[str, tuple] = {}
+        self._hot_turn: Dict[str, int] = {}
         self._category_cursor: Dict[tuple, int] = {}
         self._category_prev_ids: Dict[tuple, set] = {}
         self._magento_cursor: Dict[str, tuple] = {}
@@ -2114,12 +2142,34 @@ class DirectStoreReader:
             return self._paris_cnstrc_query(target, cat_hint, sort_by="price", sort_order="ascending", only_1p=True)
         return self._listing(store_id, STORE_BASE[store_id] + target, cat_hint, tolerant=True)
 
+    def _top_discount_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguiente página de los mayores descuentos por departamento de la tienda."""
+        sections = TOP_DISCOUNT_SECTIONS[store_id]
+        idx, page = self._top_cursor.get(store_id, (0, 1))
+        cat_hint, path, max_pages = sections[idx % len(sections)]
+        url = self._paginated_listing_url(store_id, STORE_BASE[store_id] + path, page)
+        items = self._listing(store_id, url, cat_hint, tolerant=True)
+        if len(items) >= LISTING_FULL_PAGE and page < max_pages:
+            self._top_cursor[store_id] = (idx, page + 1)
+        else:
+            self._top_cursor[store_id] = ((idx + 1) % len(sections), 1)
+        return items
+
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
         """Carril rápido: una petición a lo que más cambia (mejor descuento u ofertas) de la tienda."""
         if store_id in BIG_STORE_HOT_SECTIONS:
-            items = self._big_store_hot_slice(store_id)
+            if store_id in TOP_DISCOUNT_SECTIONS:
+                # Mismas dos peticiones por turno: mayores descuentos, y las demás secciones alternadas
+                items = self._top_discount_slice(store_id)
+                turn = self._hot_turn.get(store_id, 0)
+                self._hot_turn[store_id] = turn + 1
+                cheapest_turn = turn % 3 == 2 and store_id in CHEAPEST_FIRST_SECTIONS
+                extra = self._cheapest_first_slice(store_id) if cheapest_turn else self._big_store_hot_slice(store_id)
+            else:
+                items = self._big_store_hot_slice(store_id)
+                extra = self._cheapest_first_slice(store_id)
             seen = {p.id for p in items}
-            return items + [p for p in self._cheapest_first_slice(store_id) if p.id not in seen]
+            return items + [p for p in extra if p.id not in seen]
         if store_id in VTEX_STORES:
             return self._vtex_catalog_slice(store_id, 0, lane="hot")
         if store_id in MAGENTO_STORES:

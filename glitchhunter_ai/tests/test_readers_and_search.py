@@ -591,15 +591,20 @@ def test_big_store_hot_lane_rotates_discount_sections():
 
     reader._listing = fake_listing
 
-    for _ in range(BIG_HOT_MAX_PAGES + 1):
+    # Falabella: en cada turno, mayores descuentos; además, sus secciones y, cada tres turnos, lo más barato
+    for _ in range(3):
         reader.fetch_hot("falabella")
-    cheapest_first = [u for _, u, _, _ in seen if "sortBy=" in u]
-    assert len(cheapest_first) == BIG_HOT_MAX_PAGES + 1 and "/Smart-TV?" in cheapest_first[0]
-    fal_urls = [u for s, u, _, _ in seen if s == "falabella" and "sortBy=" not in u]
-    assert "f.range.derived.variant.discount=30%25" in fal_urls[0]
-    assert fal_urls[1].endswith("&page=2")
-    assert fal_urls[2].endswith(f"&page={BIG_HOT_MAX_PAGES}")
-    assert "/Notebooks?" in fal_urls[3] and "&page=" not in fal_urls[3]
+    fal_urls = [u for s, u, _, _ in seen if s == "falabella"]
+    assert len(fal_urls) == 6
+    assert "/Tecnologia?" in fal_urls[0] and "discount=70%25" in fal_urls[0]
+    assert "/Smartphones?" in fal_urls[1] and "discount=30%25" in fal_urls[1]
+    assert "/Electrohogar?" in fal_urls[2]   # la página anterior venía incompleta: pasa a la sección siguiente
+    assert "/Smart-TV?" in fal_urls[5] and "asc" in fal_urls[5]
+
+    seen.clear()
+    for _ in range(12):
+        reader.fetch_hot("sodimac")
+    assert not any("sortBy=" in u for _, u, _, _ in seen)   # excluido por su robots.txt
 
     seen.clear()
     for _ in range(BIG_HOT_MAX_PAGES + 1):

@@ -41,7 +41,7 @@ from glitchhunter_ai.core.models import (
 from glitchhunter_ai.core.store_health import global_store_health
 from glitchhunter_ai.notifications import DiscordAlertDispatcher, NtfyAlertDispatcher, TelegramAlertDispatcher
 from glitchhunter_ai.scrapers import get_all_scrapers
-from glitchhunter_ai.scrapers.direct_reader import DIRECT_STORES, STORE_NAMES, default_direct_reader
+from glitchhunter_ai.scrapers.direct_reader import DIRECT_STORES, STORE_NAMES, default_direct_reader, TOP_DISCOUNT_SECTIONS
 
 logger = logging.getLogger("GlitchHunter.Pipeline")
 
@@ -324,6 +324,7 @@ class GlitchHuntingPipeline:
         self._forward_seen_prices: Dict[str, float] = {}
         self._store_inflation_cache: Dict[str, Dict[str, Any]] = {}
         self._store_inflation_cache_ts: float = 0.0
+        self._inflated_sellers: set = set()
         self._social_radar = None
 
     @property
@@ -370,18 +371,30 @@ class GlitchHuntingPipeline:
     def _get_store_inflation_map(self, ttl_seconds: float = 300.0) -> Dict[str, Dict[str, Any]]:
         """Perfil empírico cacheado de tiendas con inflación crónica de precios de lista."""
         now = time.monotonic()
-        if self._store_inflation_cache and (now - self._store_inflation_cache_ts) < ttl_seconds:
+        if self._store_inflation_cache_ts and (now - self._store_inflation_cache_ts) < ttl_seconds:
             return self._store_inflation_cache
         getter = getattr(self.db, "get_store_inflation_stats", None)
         if callable(getter):
             try:
                 data = getter()
                 if isinstance(data, dict):
+                    # De estas tiendas leemos sobre todo sus rebajas: la proporción no describe su catálogo,
+                    # y quienes inflan son algunos vendedores
+                    data = {sid: info for sid, info in data.items() if sid not in TOP_DISCOUNT_SECTIONS}
+                    if isinstance(self.db, PriceDatabase):
+                        self._inflated_sellers = self.db.get_inflated_sellers()
                     self._store_inflation_cache = data
                     self._store_inflation_cache_ts = now
             except Exception as exc:
                 logger.debug(f"No se pudo calcular perfil de inflación por tienda: {exc}")
         return self._store_inflation_cache
+
+    def _inflates_prices(self, store_id: Any, seller: Any) -> bool:
+        """True si la tienda, o el vendedor externo dentro de ella, infla de forma crónica el precio "antes"."""
+        store_key = str(store_id or "").lower()
+        if (self._get_store_inflation_map().get(store_key) or {}).get("is_chronic_inflator"):
+            return True
+        return bool(seller) and (store_key, str(seller).strip().lower()) in self._inflated_sellers
 
     def _inflated_store_ids(self) -> List[str]:
         return [
@@ -628,8 +641,7 @@ class GlitchHuntingPipeline:
         # El precio tachado lo pone la tienda: perfumes, ropa o porcelanato muestran "-70%" todo el año.
         best_now = product.best_price
         bulk_count = self._bulk_price_counts.get(product.id, 0)
-        inflation_map = self._get_store_inflation_map()
-        store_inflated = bool((inflation_map.get(product.store_id.lower()) or {}).get("is_chronic_inflator"))
+        store_inflated = self._inflates_prices(product.store_id, product.seller)
         hist_stats: Dict[str, Any] = {}
         hist_getter = getattr(self.db, "get_price_history_summary", None)
         if callable(hist_getter):
@@ -1135,6 +1147,7 @@ class GlitchHuntingPipeline:
 
     def _note_bulk_prices(self, products: List[ProductItem]) -> None:
         """Registra los productos que comparten precio exacto con otros de su tienda (carga masiva)."""
+        products = [p for p in products if not self._inflates_prices(p.store_id, p.seller)]
         counts = detect_bulk_prices(products, excluded_stores=self._inflated_store_ids())
         if counts:
             stores = sorted({p.store_id for p in products if p.id in counts})
@@ -1414,7 +1427,7 @@ class GlitchHuntingPipeline:
             return False   # tiendas de ropa: solo errores de precio verificados
         store_key = str(row.get("store_id") or "").lower()
         baseline_getter = getattr(self.db, "get_baseline_price", None)
-        if (self._get_store_inflation_map().get(store_key) or {}).get("is_chronic_inflator"):
+        if self._inflates_prices(store_key, row.get("seller")):
             # En tiendas con inflación crónica de MSRP exigimos caída real contra historial (>=25%)
             baseline = baseline_getter(product_id, days=30) if callable(baseline_getter) and product_id else None
             if not (baseline and baseline > 0 and best_price <= baseline * 0.75):

@@ -254,3 +254,40 @@ def test_feed_card_shows_the_delay_for_deals_and_glitches():
     seen = (now - timedelta(hours=3)).strftime("%Y-%m-%d %H:%M:%S")
     assert "3 h antes" in format_feed_post({**base, "kind": "deal", "payload": {**deal, "price_seen_at": seen}})["price_lag_label"]
     assert format_feed_post({**base, "kind": "deal", "payload": deal})["price_lag_label"] is None
+
+
+# --- Mayores descuentos por departamento -----------------------------------------------------
+
+def _offer(pid, seller, price, normal, store="falabella", title="Notebook Lenovo IdeaPad 5"):
+    return ProductItem(
+        id=f"{store}-{pid}", store_id=store, store_name=store.title(), title=f"{title} {pid}", category="notebooks",
+        current_price=price, normal_price=normal, url=f"https://www.falabella.com/falabella-cl/product/{pid}",
+        seller=seller, source="direct",
+    )
+
+
+def test_top_discount_pages_advance_until_the_last_one():
+    reader, urls = DirectStoreReader(client=MagicMock()), []
+    sizes = iter([48, 20, 48])
+
+    def listing(_store, url, _hint, tolerant=False):
+        urls.append(url)
+        return [_offer(i, "X", 1000.0, 5000.0) for i in range(next(sizes))]
+
+    reader._listing = listing
+    for _ in range(3):
+        reader._top_discount_slice("falabella")
+    assert "page=" not in urls[0] and urls[1].endswith("&page=2") and "/Electrohogar?" in urls[2]
+
+
+def test_inflated_seller_does_not_silence_the_whole_store(tmp_path):
+    db = PriceDatabase(str(tmp_path / "t.db"))
+    pipeline = GlitchHuntingPipeline(db=db, direct_reader=MagicMock(), confirm_with_store=False)
+    inflated = [_offer(i, "Almore", 60000.0 + i * 1000, 300000.0) for i in range(12)]
+    real = [_offer(100 + i, "Falabella", 200000.0 + i * 1000, 480000.0) for i in range(5)]
+    db.upsert_products_batch(inflated + real)
+    assert db.get_inflated_sellers() == {("falabella", "almore")}
+    assert pipeline._inflates_prices("falabella", "Almore") and not pipeline._inflates_prices("falabella", "Falabella")
+    pipeline.publish_new_deals()
+    published = {post["product_id"] for post in db.get_feed(limit=100)}
+    assert published and published <= {p.id for p in real}

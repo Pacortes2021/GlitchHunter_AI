@@ -1896,6 +1896,25 @@ class PriceDatabase:
                 }
             return out
 
+    def get_inflated_sellers(self, min_products: int = 10, threshold_ratio: float = 0.8, discount_cutoff: float = 65.0) -> set:
+        """
+        Vendedores externos con casi todo a -65% o más: inflan el precio "antes" (un error de precio afecta a
+        pocos productos). Retorna pares (tienda, vendedor) en minúsculas; la propia tienda no cuenta.
+        """
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                f"""
+                SELECT LOWER(p.store_id), LOWER(p.seller)
+                FROM products p
+                WHERE p.seller IS NOT NULL AND p.normal_price > 0 AND LOWER(p.seller) != LOWER(p.store_id)
+                GROUP BY 1, 2
+                HAVING COUNT(*) >= ?
+                   AND AVG(CASE WHEN (1.0 - {self._BEST_SQL} / p.normal_price) * 100.0 >= ? THEN 1.0 ELSE 0.0 END) >= ?;
+                """,
+                (int(min_products), float(discount_cutoff), float(threshold_ratio)),
+            ).fetchall()
+        return {(r[0], r[1]) for r in rows}
+
     def clear_all(self) -> None:
         """Limpia todas las tablas (usado en tests y reseteos)."""
         with self.get_connection() as conn:
