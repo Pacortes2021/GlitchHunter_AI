@@ -703,7 +703,7 @@ def test_magento_catalog_slice_walks_pages_then_next_section():
     reader = DirectStoreReader(client=client, backoff=StoreBackoff(clock=_FakeClock()))
     reader.fetch_catalog_slice("dbs")
     urls = [c.args[0] for c in client.get.call_args_list]
-    assert urls == ["https://dbs.cl/sale?product_list_limit=36&p=1", "https://dbs.cl/sale?product_list_limit=36&p=2"]
+    assert urls == ["https://dbs.cl/sale", "https://dbs.cl/sale?p=2"]
     # Al pasar el total (532 = 15 páginas) salta a la siguiente sección
     # (antes, el carril rápido relee la primera página de la primera sección)
     reader._magento_cursor["dbs"] = (0, 15)
@@ -711,8 +711,7 @@ def test_magento_catalog_slice_walks_pages_then_next_section():
     client.get.reset_mock()
     reader.fetch_catalog_slice("dbs")
     assert [c.args[0] for c in client.get.call_args_list] == [
-        "https://dbs.cl/sale?product_list_limit=36&p=1",
-        "https://dbs.cl/sale?product_list_limit=36&p=15", "https://dbs.cl/perfumes/mujer?product_list_limit=36&p=1",
+        "https://dbs.cl/sale", "https://dbs.cl/sale?p=15", "https://dbs.cl/perfumes/mujer",
     ]
 
 

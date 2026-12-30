@@ -33,12 +33,13 @@ logger = logging.getLogger("glitchhunter.scrapers.direct_reader")
 # Tiendas VTEX: su API pública de catálogo (/api/catalog_system/pub/products/search) entrega precio,
 # precio normal y stock, sin autenticación. Se recorre el catálogo completo por tramos, como PC Factory.
 # id -> (nombre, sitio, categoría por defecto)
+# No se leen Oster, Dimarsa, Construplaza, Dimarine, Maxservice, Ventus, Coleman, H&M, Ferouch, Treck, Newman ni
+# Swarovski (su robots.txt excluye esta API), ni Converse y Coliseum (excluyen todo a lectores no autorizados).
 VTEX_STORES: Dict[str, tuple] = {
     "sony": ("Sony Store", "https://store.sony.cl", "tecnologia"),
     "motorola": ("Motorola", "https://www.motorola.cl", "smartphones"),
     "electrolux": ("Electrolux", "https://www.electrolux.cl", "linea_blanca"),
     "fensa": ("Fensa", "https://www.tiendafensa.cl", "linea_blanca"),
-    "oster": ("Oster", "https://www.oster.cl", "linea_blanca"),
     "casaroyal": ("Casa Royal", "https://www.casaroyal.cl", "tecnologia"),
     "nike": ("Nike", "https://www.nike.cl", "otros"),
     "levis": ("Levi's", "https://www.levi.cl", "otros"),
@@ -48,20 +49,14 @@ VTEX_STORES: Dict[str, tuple] = {
     "dimeiggs": ("Dimeiggs", "https://www.dimeiggs.cl", "otros"),
     "drsimi": ("Dr. Simi", "https://www.drsimi.cl", "otros"),
     "mademsa": ("Mademsa", "https://www.tiendamademsa.cl", "linea_blanca"),
-    "dimarsa": ("Dimarsa", "https://www.dimarsa.cl", "otros"),
     "marsella": ("Ferretería Marsella", "https://www.ferreteriamarsella.cl", "otros"),
-    "construplaza": ("Construplaza", "https://www.construplaza.cl", "otros"),
     "tiendasalfa": ("Tiendas Alfa", "https://www.tiendasalfa.cl", "otros"),
     "tramontina": ("Tramontina", "https://www.tramontina.cl", "otros"),
-    "dimarine": ("Dimarine", "https://www.dimarine.cl", "otros"),
     "lavinoteca": ("La Vinoteca", "https://www.lavinoteca.cl", "otros"),
-    "maxservice": ("Maxservice", "https://www.maxservice.cl", "otros"),
-    "ventus": ("Ventus", "https://www.ventuscorp.cl", "otros"),
     "karcher": ("Kärcher", "https://www.karcherstore.cl", "otros"),
     "esika": ("Ésika", "https://esika.tiendabelcorp.cl", "otros"),
     "lbel": ("L'Bel", "https://lbel.tiendabelcorp.cl", "otros"),
     "clubsoftys": ("Club Softys", "https://www.clubsoftys.cl", "otros"),
-    "coleman": ("Coleman", "https://www.coleman.cl", "otros"),
     "marleycoffee": ("Marley Coffee", "https://www.marleycoffee.cl", "otros"),
     "bbqgrill": ("BBQ Grill", "https://www.bbqgrill.cl", "otros"),
     "blanik": ("Blanik", "https://www.blanik.cl", "otros"),
@@ -69,17 +64,12 @@ VTEX_STORES: Dict[str, tuple] = {
     "colloky": ("Colloky", "https://www.colloky.cl", "otros"),
     "ficcus": ("Ficcus", "https://www.ficcus.cl", "otros"),
     "zapatos": ("Zapatos.cl", "https://www.zapatos.cl", "otros"),
-    "hm": ("H&M", "https://cl.hm.com", "otros"),
     "dolly": ("Dolly", "https://www.dolly.cl", "otros"),
-    "ferouch": ("Ferouch", "https://www.ferouch.cl", "otros"),
     "calvinklein": ("Calvin Klein", "https://www.calvinklein.cl", "otros"),
     "theline": ("The Line", "https://www.theline.cl", "otros"),
     "tommy": ("Tommy Hilfiger", "https://cl.tommy.com", "otros"),
-    "treck": ("Treck", "https://www.treck.cl", "otros"),
     "velez": ("Vélez", "https://www.velez.cl", "otros"),
     "privilege": ("Privilege", "https://www.privilege.cl", "otros"),
-    "newman": ("Newman", "https://www.newman.cl", "otros"),
-    "swarovski": ("Swarovski", "https://www.swarovski.cl", "otros"),
     "womensecret": ("Women'secret", "https://www.womensecret.cl", "otros"),
     "totto": ("Totto", "https://cl.totto.com", "otros"),
     "oneill": ("O'Neill", "https://www.oneill.cl", "otros"),
@@ -154,60 +144,68 @@ SHOPIFY_INFLATED_COMPARE_PRICE = {"kitchencenter"}
 # finalPrice/oldPrice). Se recorren sus secciones por páginas de 36, rotando en cada ciclo.
 # id -> (nombre, sitio, categoría por defecto, secciones)
 MAGENTO_STORES: Dict[str, tuple] = {
-    "thenorthface": ("The North Face", "https://www.thenorthface.cl", "otros", ("/hombre", "/mujer")),
-    "converse": ("Converse", "https://www.converse.cl", "otros", ("/hombre", "/mujer")),
-    "lacoste": ("Lacoste", "https://www.lacoste.cl", "otros", ("/hombre", "/mujer")),
-    "marmot": ("Marmot", "https://www.marmot.cl", "otros", ("/hombre", "/mujer")),
-    "sparta": ("Sparta", "https://sparta.cl", "otros", ("/zapatillas.html",)),
+    "thenorthface": ("The North Face", "https://www.thenorthface.cl", "otros", ("/sale", "/hombre", "/mujer")),
+    "lacoste": ("Lacoste", "https://www.lacoste.cl", "otros", ("/sale", "/hombre", "/mujer")),
+    "marmot": ("Marmot", "https://www.marmot.cl", "otros", ("/sale", "/hombre", "/mujer")),
+    "sparta": ("Sparta", "https://sparta.cl", "otros", ("/sale.html", "/zapatillas.html",)),
     "dbs": ("DBS", "https://dbs.cl", "otros", ("/sale", "/perfumes/mujer", "/perfumes/hombre")),
     "antartica": ("Antártica", "https://www.antartica.cl", "otros", ("/promociones.html", "/libros-importados.html", "/libros.html")),
     "weplay": ("Weplay", "https://www.weplay.cl", "consolas", ("/oferta.html", "/consolas.html")),
     "sdn": ("SDN Neumáticos", "https://sdn.cl", "otros", ("/ofertas.html", "/neumaticos.html")),
     "novasalud": ("Novasalud", "https://www.novasalud.cl", "otros", ("/ofertas", "/medicamentos", "/cuidado-personal")),
-    "ebest": ("eBest", "https://www.ebest.cl", "otros", ("/fotografia-video.html", "/audio.html", "/bicicleta.html")),
+    "ebest": ("eBest", "https://www.ebest.cl", "otros", ("/ofertas.html", "/fotografia-video.html", "/audio.html", "/bicicleta.html")),
     "bathandbodyworks": ("Bath & Body Works", "https://www.bathandbodyworks.cl", "otros", ("/catalogo",)),
-    "schilling": ("Schilling", "https://www.schilling.cl", "otros", ("/lentes-de-sol.html", "/lentes-opticos.html")),
+    "schilling": ("Schilling", "https://www.schilling.cl", "otros", ("/ofertas.html", "/lentes-de-sol.html", "/lentes-opticos.html")),
     "flex": ("Flex", "https://www.flex.cl", "otros", ("/ofertas", "/camas", "/colchones")),
-    "headchile": ("Head", "https://www.headchile.com", "otros", ("/mochilas", "/maletas")),
+    "headchile": ("Head", "https://www.headchile.com", "otros", ("/cyber", "/mochilas", "/maletas")),
     "epson": ("Tienda Epson", "https://www.tiendaepson.cl", "otros", ("/ofertas", "/impresoras", "/proyectores")),
     "umbro": ("Umbro", "https://umbro.cl", "otros", ("/outlet", "/hombre")),
     "kotting": ("Kotting", "https://www.kotting.cl", "otros", ("/sale.html", "/vestuario.html")),
-    "roly": ("Roly", "https://www.roly.cl", "otros", ("/hombre.html", "/mujer.html")),
+    "roly": ("Roly", "https://www.roly.cl", "otros", ("/ofertas.html", "/hombre.html", "/mujer.html")),
     "surprice": ("Surprice", "https://www.surprice.cl", "otros", ("/ofertas", "/hombre", "/mujer")),
-    "ash": ("Ash", "https://www.ashchile.cl", "otros", ("/women.html",)),
+    "ash": ("Ash", "https://www.ashchile.cl", "otros", ("/sale.html", "/women.html",)),
     "bananarepublic": ("Banana Republic", "https://www.bananarepublic.cl", "otros", ("/sale", "/mujer-cat", "/hombre-cat")),
-    "brooksbrothers": ("Brooks Brothers", "https://www.brooksbrothers.cl", "otros", ("/hombre", "/mujer")),
-    "calubags": ("Calu Bags", "https://www.calubags.com", "otros", ("/todo-calu",)),
-    "dcshoes": ("DC Shoes", "https://www.dcshoes.cl", "otros", ("/hombre", "/mujer")),
+    "brooksbrothers": ("Brooks Brothers", "https://www.brooksbrothers.cl", "otros", ("/sale", "/hombre", "/mujer")),
+    "calubags": ("Calu Bags", "https://www.calubags.com", "otros", ("/cyber", "/todo-calu",)),
+    "dcshoes": ("DC Shoes", "https://www.dcshoes.cl", "otros", ("/sale", "/hombre", "/mujer")),
     "globe": ("Globe", "https://globebrand.cl", "otros", ("/footwear.html",)),
-    "guess": ("Guess", "https://www.guess.cl", "otros", ("/mujer", "/carteras", "/hombre")),
+    "guess": ("Guess", "https://www.guess.cl", "otros", ("/sale", "/mujer", "/carteras", "/hombre")),
     "jayson": ("Jayson", "https://www.jayson.cl", "otros", ("/sale.html", "/institucional.html")),
     "kannu": ("Kannu", "https://www.kannu.cl", "otros", ("/sale.html", "/kannu-mujer.html", "/hombre.html")),
-    "kipling": ("Kipling", "https://www.kipling.cl", "otros", ("/carteras", "/mochilas", "/accesorios")),
+    "kipling": ("Kipling", "https://www.kipling.cl", "otros", ("/sale", "/carteras", "/mochilas", "/accesorios")),
     "magriffe": ("Magriffe", "https://www.magriffe.cl", "otros", ("/outlet.html", "/oportunidades.html")),
     "mammut": ("Mammut", "https://www.mammut.cl", "otros", ("/sale", "/hombre", "/mujer", "/equipamiento")),
-    "mauiandsons": ("Maui and Sons", "https://mauiandsons.cl", "otros", ("/hombre.html", "/mujer.html", "/kids.html")),
+    "mauiandsons": ("Maui and Sons", "https://mauiandsons.cl", "otros", ("/sale.html", "/hombre.html", "/mujer.html", "/kids.html")),
     "mcgregor": ("McGregor", "https://www.mcgregor.cl", "otros", ("/sale.html", "/casual.html")),
     "potros": ("Potros", "https://www.potros.cl", "otros", ("/sale.html", "/vestuario.html")),
     "rapsodia": ("Rapsodia", "https://www.rapsodia.cl", "otros", ("/special-prices.html", "/woman.html")),
-    "ripcurl": ("Rip Curl", "https://ripcurl.cl", "otros", ("/hombre.html", "/mujer.html", "/juvenil.html")),
+    "ripcurl": ("Rip Curl", "https://ripcurl.cl", "otros", ("/sale.html", "/hombre.html", "/mujer.html", "/juvenil.html")),
     "rusty": ("Rusty", "https://rusty.cl", "otros", ("/sale.html", "/hombre.html")),
     "stoked": ("Stoked", "https://www.stoked.cl", "otros", ("/hombre", "/mujer")),
-    "gap": ("Gap", "https://www.gap.cl", "otros", ("/mujer", "/hombre", "/ni-os")),
+    "gap": ("Gap", "https://www.gap.cl", "otros", ("/sale", "/mujer", "/hombre", "/ni-os")),
     "ugg": ("UGG", "https://www.ugg.cl", "otros", ("/sale", "/mujer", "/hombre")),
     "victoriassecret": ("Victoria's Secret", "https://www.victoriassecret.cl", "otros", ("/bras", "/panties", "/beauty")),
-    "volcom": ("Volcom", "https://volcom.cl", "otros", ("/hombre.html", "/footwear.html")),
+    "volcom": ("Volcom", "https://volcom.cl", "otros", ("/sale.html", "/hombre.html", "/footwear.html")),
     "farmaciamapuche": ("Farmacia Mapuche", "https://farmaciamapuche.cl", "otros", ("/ofertas.html", "/suplementos-y-alimentos", "/cosmetica-natural-y-belleza", "/medicamentos-naturales")),
-    "rosen": ("Rosen", "https://www.rosen.cl", "otros", ("/camas-y-colchones.html", "/muebles.html", "/ropa-de-cama.html")),
-    "cannonhome": ("Cannon Home", "https://cannonhome.cl", "otros", ("/12-ropa-de-cama", "/plaza", "/dormitorio", "/bano")),
+    "rosen": ("Rosen", "https://www.rosen.cl", "otros", ("/sale.html", "/camas-y-colchones.html", "/muebles.html", "/ropa-de-cama.html")),
+    "cannonhome": ("Cannon Home", "https://cannonhome.cl", "otros", ("/67-sale", "/12-ropa-de-cama", "/plaza", "/dormitorio", "/bano")),
     "wa2": ("Wa2", "https://www.wa2.cl", "otros", ("/colecciones",)),
-    "coliseum": ("Coliseum", "https://coliseumstore.cl", "otros", ('/sale', '/todo-ropa', '/hombre/calzado', '/mujer/zapatillas')),
     "todomoda": ("Todo Moda", "https://cl.todomoda.com", "otros", ('/sale.html', '/accesorios.html')),
     "kliper": ("Kliper", "https://www.kliper.cl", "otros", ('/ofertas', '/hombre', '/mujer')),
 }
-# Tiendas cuyo robots.txt prohíbe las direcciones con parámetros ("Disallow: /*?") y responden 403 a ellas:
+# Tiendas cuyo robots.txt prohíbe las direcciones con parámetros ("Disallow: /*?"):
 # se lee solo la primera página de cada sección, sin parámetros, que sí está permitida.
-MAGENTO_PLAIN_URL_STORES = {"potros", "mcgregor", "kotting", "kannu", "jayson"}
+MAGENTO_PLAIN_URL_STORES = {
+    "potros", "mcgregor", "kotting", "kannu", "jayson", "sparta", "flex", "headchile", "ash", "calubags",
+    "magriffe", "rapsodia", "todomoda",
+}
+# Estas permiten avanzar de página (?p=2), pero excluyen product_list_limit
+MAGENTO_NO_LIMIT_STORES = {
+    "dbs", "antartica", "weplay", "novasalud", "epson", "roly", "globe", "mauiandsons", "ripcurl", "rusty",
+    "volcom", "rosen", "wa2",
+}
+MAGENTO_SEARCH_STORES = {"weplay"}   # las demás excluyen su buscador (/catalogsearch/)
+MAGENTO_HOT_MAX_PAGES = 8            # páginas de la sección de ofertas que rota el carril rápido
 MAGENTO_PAGE_SIZE = 36
 MAGENTO_PAGES_PER_CYCLE = 2
 
@@ -230,7 +228,7 @@ def _shopify_session() -> Any:
 # muestra 40%+ de descuento en ~18% de sus productos (un micrófono de $18.990 con "normal" $54.990);
 # Construplaza, Coleman e Il Gioco muestran "descuento" en casi el 100% del catálogo.
 # Ahí la referencia es el precio actual y las bajas reales se detectan contra el historial propio.
-VTEX_INFLATED_LIST_PRICE = {"casaroyal", "construplaza", "coleman", "ilgioco", "jansport", "chilemat", "fernapet"}
+VTEX_INFLATED_LIST_PRICE = {"casaroyal", "ilgioco", "jansport", "chilemat", "fernapet"}
 VTEX_PAGE_SIZE = 50          # máximo que acepta la API
 VTEX_MAX_OFFSET = 2500       # VTEX no pagina más allá de _from=2500
 VTEX_PAGES_PER_CYCLE = 4     # 200 productos por tienda y ciclo
@@ -239,6 +237,7 @@ VTEX_PAGES_PER_CYCLE = 4     # 200 productos por tienda y ciclo
 # de ofertas (Magento, Santa Isabel). Así un descuento grande aparece en minutos, no en horas.
 VTEX_HOT_ORDER = "OrderByBestDiscountDESC"
 VTEX_HOT_MAX_OFFSET = 200    # rota las primeras 4 páginas (200 productos) de mayor descuento
+VTEX_DEEP_DISCOUNT = 40.0    # además, un turno de cada dos sigue más atrás mientras haya descuentos así
 # Tiendas de html_stores.py
 HTML_PAGES_PER_CYCLE = 3
 HTML_HOT_MAX_PAGES = 3
@@ -253,7 +252,7 @@ DIRECT_STORES = (
 )
 
 # Secciones de ofertas: el carril rápido de una tienda Magento relee su primera sección solo si es una de estas
-_SALE_SECTION_RE = re.compile(r"sale|oferta|outlet|promo|special|oportunidad|liquidac|descuento|rebaja", re.IGNORECASE)
+_SALE_SECTION_RE = re.compile(r"sale|oferta|outlet|promo|special|oportunidad|liquidac|descuento|rebaja|cyber", re.IGNORECASE)
 # Colecciones Shopify de ofertas: primero los nombres exactos, luego cualquier coincidencia
 _SHOPIFY_SALE_EXACT = ("sale", "ofertas", "outlet", "descuentos", "liquidacion", "rebajas", "promociones", "oferta")
 # "black" solo como evento (Black Friday / Black Days): Patagonia tiene la línea de bolsos "Black Hole"
@@ -264,7 +263,7 @@ _SHOPIFY_SALE_RE = re.compile(
 
 def supports_live_search(store_id: str) -> bool:
     """Tiendas cuyo buscador propio se puede consultar (DirectStoreReader.search devuelve resultados)."""
-    return (store_id in VTEX_STORES or (store_id in MAGENTO_STORES and store_id not in MAGENTO_PLAIN_URL_STORES)
+    return (store_id in VTEX_STORES or store_id in MAGENTO_SEARCH_STORES
             or store_id in ("falabella", "ripley", "paris", "pcfactory"))
 
 
@@ -1579,6 +1578,8 @@ class DirectStoreReader:
         self._catalog_cursor: Dict[str, int] = {}
         self._catalog_pages: Dict[str, int] = {}
         self._vtex_hot_cursor: Dict[str, int] = {}
+        self._vtex_far_cursor: Dict[str, int] = {}     # turnos que siguen más allá de VTEX_HOT_MAX_OFFSET
+        self._magento_hot_cursor: Dict[str, int] = {}
         self._big_hot_cursor: Dict[str, tuple] = {}
         self._cheapest_cursor: Dict[str, int] = {}
         self._top_cursor: Dict[str, tuple] = {}
@@ -1698,16 +1699,18 @@ class DirectStoreReader:
     # --- Tiendas Magento 2 (listados HTML) --------------------------------------
     def _magento_catalog_slice(self, store_id: str, lane: str = "both") -> List[ProductItem]:
         """Las siguientes páginas de las secciones de la tienda (cursor: sección y página)."""
-        _, base, _, sections = MAGENTO_STORES[store_id]
+        sections = MAGENTO_STORES[store_id][3]
         items: List[ProductItem] = []
         if lane == "hot" and not magento_has_sale_section(store_id):
             return items
         section_idx, page = self._magento_cursor.get(store_id, (0, 1))
         if store_id in MAGENTO_PLAIN_URL_STORES:
             return self._magento_plain_section(store_id, 0 if lane == "hot" else section_idx, advance=lane != "hot")
-        if lane == "hot" or (lane == "both" and (section_idx % len(sections), page) != (0, 1)):
-            # Carril rápido: la primera sección (ofertas/sale en la mayoría) se relee en cada ciclo
-            html = self._get_html(store_id, f"{base}{sections[0]}?product_list_limit={MAGENTO_PAGE_SIZE}&p=1")
+        if lane == "hot":
+            return self._magento_hot(store_id)
+        if lane == "both" and (section_idx % len(sections), page) != (0, 1):
+            # La primera sección (ofertas/sale en la mayoría) se relee en cada ciclo
+            html = self._get_html(store_id, self._magento_url(store_id, sections[0], 1))
             if html is None:
                 return items
             try:
@@ -1715,18 +1718,17 @@ class DirectStoreReader:
             except (BlockedError, ValueError, KeyError) as exc:
                 self.backoff.record_block(store_id, f"formato inesperado: {exc}")
                 return items
-            if lane == "hot":
-                self.backoff.record_success(store_id)
-                return items
         for _ in range(MAGENTO_PAGES_PER_CYCLE):
             path = sections[section_idx % len(sections)]
-            url = f"{base}{path}?product_list_limit={MAGENTO_PAGE_SIZE}&p={page}"
+            url = self._magento_url(store_id, path, page)
+            # Una sección de ofertas puede quedar vacía al terminar la campaña: se pasa a la siguiente
+            may_be_empty = page > 1 or bool(_SALE_SECTION_RE.search(path))
             # Pasado el final de una sección la tienda responde una página sin productos: eso es el fin
-            # de la sección, no un bloqueo (solo la primera página vacía cuenta como bloqueo).
-            html = self._get_html(store_id, url, allow_empty=page > 1)
+            # de la sección, no un bloqueo (la primera página vacía sí, salvo en ofertas).
+            html = self._get_html(store_id, url, allow_empty=may_be_empty)
             if html is None:
                 # Solo una página realmente vacía cierra la sección; un error de red conserva la posición
-                if page > 1 and self._empty_page.get(store_id):
+                if may_be_empty and self._empty_page.get(store_id):
                     section_idx, page = (section_idx + 1) % len(sections), 1
                     continue
                 break
@@ -1750,11 +1752,42 @@ class DirectStoreReader:
         self._magento_cursor[store_id] = (section_idx, page)
         return items
 
+    @staticmethod
+    def _magento_url(store_id: str, path: str, page: int) -> str:
+        """Dirección de una página del listado, solo con los parámetros que permite el robots.txt de la tienda."""
+        base = MAGENTO_STORES[store_id][1]
+        if store_id in MAGENTO_PLAIN_URL_STORES:
+            return f"{base}{path}"
+        if store_id in MAGENTO_NO_LIMIT_STORES:
+            return f"{base}{path}?p={page}" if page > 1 else f"{base}{path}"
+        return f"{base}{path}?product_list_limit={MAGENTO_PAGE_SIZE}&p={page}"
+
+    def _magento_hot(self, store_id: str) -> List[ProductItem]:
+        """Carril rápido: una página de la sección de ofertas por turno, rotando las primeras."""
+        page = self._magento_hot_cursor.get(store_id, 1)
+        # Sin productos no es un bloqueo: la campaña pudo terminar o la sección tiene menos páginas
+        html = self._get_html(store_id, self._magento_url(store_id, MAGENTO_STORES[store_id][3][0], page), allow_empty=True)
+        items: List[ProductItem] = []
+        if html is not None:
+            try:
+                items, total = parse_magento_listing(store_id, html)
+                self.backoff.record_success(store_id)
+            except (BlockedError, ValueError, KeyError) as exc:
+                self.backoff.record_block(store_id, f"formato inesperado: {exc}")
+        elif not self._empty_page.get(store_id):
+            return items   # error de red o pausa: se reintenta la misma página
+        more = items and page < MAGENTO_HOT_MAX_PAGES and not (total and page * len(items) >= total)
+        self._magento_hot_cursor[store_id] = page + 1 if more else 1
+        return items
+
     def _magento_plain_section(self, store_id: str, section_idx: int, advance: bool) -> List[ProductItem]:
         """Primera página de una sección, sin parámetros en la dirección (ver MAGENTO_PLAIN_URL_STORES)."""
         _, base, _, sections = MAGENTO_STORES[store_id]
-        html = self._get_html(store_id, f"{base}{sections[section_idx % len(sections)]}")
+        path = sections[section_idx % len(sections)]
+        html = self._get_html(store_id, f"{base}{path}", allow_empty=bool(_SALE_SECTION_RE.search(path)))
         if html is None:
+            if advance and self._empty_page.get(store_id):
+                self._magento_cursor[store_id] = ((section_idx + 1) % len(sections), 1)
             return []
         try:
             items = parse_magento_listing(store_id, html)[0]
@@ -2006,8 +2039,32 @@ class DirectStoreReader:
         total = int(resources.rsplit("/", 1)[-1]) if resources.rsplit("/", 1)[-1].isdigit() else None
         return items, total
 
+    @staticmethod
+    def _mostly_big_discounts(items: List[ProductItem]) -> bool:
+        return bool(items) and 2 * sum(p.discount_percentage >= VTEX_DEEP_DISCOUNT for p in items) >= len(items)
+
+    def _vtex_far_slice(self, store_id: str) -> List[ProductItem]:
+        """Mayores descuentos más allá de los primeros VTEX_HOT_MAX_OFFSET, mientras abunden los de 40% o más."""
+        offset = self._vtex_far_cursor.get(store_id, VTEX_HOT_MAX_OFFSET)
+        result = self._vtex_query(
+            store_id, params={"_from": offset, "_to": offset + VTEX_PAGE_SIZE - 1, "O": VTEX_HOT_ORDER},
+        )
+        if result is None:
+            return []
+        items, total = result
+        offset += VTEX_PAGE_SIZE
+        if not self._mostly_big_discounts(items) or offset >= min(total or 0, VTEX_MAX_OFFSET):
+            offset = VTEX_HOT_MAX_OFFSET   # vuelve a empezar
+        self._vtex_far_cursor[store_id] = offset
+        return items
+
     def _vtex_catalog_slice(self, store_id: str, pages: int, lane: str = "both") -> List[ProductItem]:
         items: List[ProductItem] = []
+        if lane == "hot" and store_id in self._vtex_far_cursor:
+            turn = self._hot_turn.get(store_id, 0)
+            self._hot_turn[store_id] = turn + 1
+            if turn % 2 == 0:
+                return self._vtex_far_slice(store_id)
         if lane in ("both", "hot"):
             hot_offset = self._vtex_hot_cursor.get(store_id, 0) if lane == "hot" else 0
             hot = self._vtex_query(
@@ -2025,6 +2082,11 @@ class DirectStoreReader:
                     self._vtex_hot_cursor[store_id] = next_hot
                 else:
                     self._vtex_hot_cursor[store_id] = 0
+                    # Si la última de estas páginas aún trae descuentos grandes, hay más detrás
+                    if next_hot >= VTEX_HOT_MAX_OFFSET and self._mostly_big_discounts(hot_items):
+                        self._vtex_far_cursor.setdefault(store_id, VTEX_HOT_MAX_OFFSET)
+                    else:
+                        self._vtex_far_cursor.pop(store_id, None)
                 return items
         offset = self._catalog_cursor.get(store_id, 0)
         for _ in range(max(1, pages)):
@@ -2358,10 +2420,10 @@ class DirectStoreReader:
             return []   # catálogos chicos: basta con las categorías
         elif store_id in SHOPIFY_STORES:
             return []   # cada petición cuenta para el freno de Shopify: basta con el catálogo rotativo
-        elif store_id in MAGENTO_PLAIN_URL_STORES:
-            return []   # su robots.txt no permite direcciones con parámetros, como las del buscador
         elif store_id in MAGENTO_STORES:
-            url = f"{MAGENTO_STORES[store_id][1]}/catalogsearch/result/?q={q}&product_list_limit={MAGENTO_PAGE_SIZE}"
+            if store_id not in MAGENTO_SEARCH_STORES:
+                return []   # su robots.txt excluye el buscador
+            url = f"{MAGENTO_STORES[store_id][1]}/catalogsearch/result/?q={q}"
             html = self._get_html(store_id, url, allow_empty=True)   # sin resultados no es un bloqueo
             try:
                 return parse_magento_listing(store_id, html)[0] if html else []
