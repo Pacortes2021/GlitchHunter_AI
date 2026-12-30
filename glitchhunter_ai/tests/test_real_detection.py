@@ -291,3 +291,47 @@ def test_inflated_seller_does_not_silence_the_whole_store(tmp_path):
     pipeline.publish_new_deals()
     published = {post["product_id"] for post in db.get_feed(limit=100)}
     assert published and published <= {p.id for p in real}
+
+
+# --- Direcciones que los sitios excluyen ----------------------------------------------------------
+
+def test_abc_and_sodimac_never_use_excluded_urls():
+    from glitchhunter_ai.scrapers.direct_reader import CATEGORY_PATHS, supports_live_search
+
+    reader, urls = DirectStoreReader(client=MagicMock()), []
+    reader._get_html = lambda _s, url, **_k: urls.append(url)
+    for store in ("abc", "sodimac"):
+        for _ in range(30):
+            reader.fetch_hot(store)
+        for category in CATEGORY_PATHS[store]:
+            reader.fetch_category(store, category)
+        assert reader.search(store, "notebook") == [] and not supports_live_search(store)
+    assert any("/ofertas-exclusivas-tarjeta-abc/" in u for u in urls)
+    excluded = ("srule", "sortBy", "Ntt=", "/on/demandware.store/", "?q=", "/buscar/", "category_paths")
+    assert [u for u in urls if any(x in u for x in excluded)] == []
+
+
+def test_odum_coupon_amount_is_not_a_price():
+    from glitchhunter_ai.scrapers.social_radar import ODUM_POSTS_URL, parse_odum_html
+
+    def row(tid, title):
+        return (f'<div class="structItem"><div class="structItem-title"><span>Ofertas</span>'
+                f'<a href="/tema/x.{tid}/">{title}</a></div></div>')
+
+    deals = parse_odum_html(row(1, "Alerta $2.500 OFF en compras sobre 20 mil") + row(2, "Zapatilla Puma $34.990"))
+    assert [d["current_price"] for d in deals] == [34990.0]
+    assert "/whats-new/" not in ODUM_POSTS_URL
+
+
+def test_big_card_savings_over_internet_price_reach_the_channel(tmp_path):
+    db = PriceDatabase(str(tmp_path / "t.db"))
+    pipeline = GlitchHuntingPipeline(db=db, direct_reader=MagicMock(), confirm_with_store=False)
+
+    def bed(pid, store, internet, card):
+        p = _offer(pid, None, internet, internet, store=store, title="Cama Europea King Rosen")
+        return p.model_copy(update={"card_price": card, "category": "hogar"})
+
+    big, small, other = bed(1, "abc", 819990.0, 573993.0), bed(2, "abc", 199990.0, 139993.0), bed(3, "paris", 819990.0, 573993.0)
+    db.upsert_products_batch([big, small, other])
+    pipeline.publish_new_deals()
+    assert [post["product_id"] for post in db.get_feed(limit=100)] == [big.id]

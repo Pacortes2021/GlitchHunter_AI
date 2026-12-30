@@ -265,7 +265,7 @@ _SHOPIFY_SALE_RE = re.compile(
 def supports_live_search(store_id: str) -> bool:
     """Tiendas cuyo buscador propio se puede consultar (DirectStoreReader.search devuelve resultados)."""
     return (store_id in VTEX_STORES or (store_id in MAGENTO_STORES and store_id not in MAGENTO_PLAIN_URL_STORES)
-            or store_id in ("falabella", "ripley", "paris", "abc", "sodimac", "pcfactory"))
+            or store_id in ("falabella", "ripley", "paris", "pcfactory"))
 
 
 def magento_has_sale_section(store_id: str) -> bool:
@@ -341,10 +341,14 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
         ("hogar", "/sodimac-cl/lista/cat2079/Parrillas-y-accesorios?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
     ),
     "abc": (
-        ("televisores", "/tecnologia/televisores/?srule=price-low-to-high&sz=48"),
-        ("smartphones", "/tecnologia/celulares/?srule=price-low-to-high&sz=48"),
-        ("audio", "/tecnologia/audio/?srule=price-low-to-high&sz=48"),
-        ("linea_blanca", "/linea-blanca/refrigeradores/?srule=price-low-to-high&sz=48"),
+        # Sin srule (orden): su robots.txt lo excluye
+        ("televisores", "/tecnologia/televisores/?sz=48"),
+        ("smartphones", "/tecnologia/celulares/?sz=48"),
+        ("notebooks", "/tecnologia/computadores/?sz=48"),
+        ("audio", "/tecnologia/audio/?sz=48"),
+        ("consolas", "/tecnologia/mundo-gamer/?sz=48"),
+        ("linea_blanca", "/linea-blanca/refrigeradores/?sz=48"),
+        ("electrodomesticos", "/linea-blanca/electrodomesticos/?sz=48"),
     ),
 }
 
@@ -402,6 +406,10 @@ TOP_DISCOUNT_SECTIONS: Dict[str, tuple] = {
         ("hogar", f"{_SOD}CATG10503/Terrazas?{_SODIMAC_1P}{_discount_filter(30)}", 4),
         ("hogar", f"{_SOD}cat1008/Muebles?{_SODIMAC_1P}{_discount_filter(50)}", 5),
         ("hogar", f"{_SOD}cat1005/Dormitorio?{_SODIMAC_1P}{_discount_filter(50)}", 7),
+    ),
+    # ABC: precios exclusivos con su tarjeta, hasta 30% bajo el precio internet del momento
+    "abc": (
+        (OTHER_CATEGORY, "/especial/ofertas-exclusivas-tarjeta-abc/?sz=48", 40),
     ),
 }
 LISTING_FULL_PAGE = 40   # con menos productos es la última página de la sección
@@ -526,14 +534,13 @@ CATEGORY_PATHS: Dict[str, Dict[str, str]] = {
         "deportes": "/falabella-cl/category/cat2036/Fitness",
         "vestuario": "/falabella-cl/category/cat2083/Zapatillas",
     },
-    # Sodimac: las rutas /lista/cat... soportan paginación y filtros de Falabella; otras categorías siguen vía búsqueda.
+    # Sodimac: las rutas /lista/cat... soportan paginación y filtros de Falabella (su robots.txt excluye el buscador).
     "sodimac": {
         "televisores": "/sodimac-cl/lista/cat7190148/Smart-TV",
         "linea_blanca": "/sodimac-cl/lista/cat3205/Refrigeradores",
         "lavadoras": "/sodimac-cl/lista/cat4060/Lavadoras",
-        "herramientas": "/sodimac-cl/search?Ntt=taladro",
-        "notebooks": "/sodimac-cl/search?Ntt=notebook",
-        "consolas": "/sodimac-cl/search?Ntt=playstation",
+        "herramientas": "/sodimac-cl/lista/cat18320014/Herramientas-electricas-e-inalambricas",
+        "consolas": "/sodimac-cl/lista/cat2023/Videojuegos",
         "audio": "/sodimac-cl/lista/cat2005/Audio",
         "electrodomesticos": "/sodimac-cl/lista/cat2034/Electrodomesticos-Cocina",
         "monitores": "/sodimac-cl/lista/cat2062/Monitores",
@@ -557,17 +564,16 @@ CATEGORY_PATHS: Dict[str, Dict[str, str]] = {
         "deportes": "/outlet/outlet-deportes/",
         "vestuario": "/outlet/?sortby=best-discount+desc",
     },
-    # ABC (Salesforce Commerce Cloud): ?sz=48 trae 48 productos por página; categorías faltantes vía búsqueda
-    # (la búsqueda "consola" sola devuelve sofás "consola", así que se consulta "playstation nintendo")
+    # ABC (Salesforce Commerce Cloud): ?sz=48 trae 48 productos por página (su robots.txt excluye el buscador)
     "abc": {
         "televisores": "/tecnologia/televisores/?sz=48",
         "smartphones": "/tecnologia/celulares/?sz=48",
         "linea_blanca": "/linea-blanca/refrigeradores/?sz=48",
-        "notebooks": "/on/demandware.store/Sites-Abc-Site/es_CL/Search-Show?q=notebook&sz=48",
-        "consolas": "/on/demandware.store/Sites-Abc-Site/es_CL/Search-Show?q=playstation+nintendo&sz=48",
+        "notebooks": "/tecnologia/computadores/notebooks/?sz=48",
+        "consolas": "/tecnologia/mundo-gamer/?sz=48",
         "audio": "/tecnologia/audio/?sz=48",
-        "electrodomesticos": "/on/demandware.store/Sites-Abc-Site/es_CL/Search-Show?q=freidora+cafetera&sz=48",
-        "hogar": "/on/demandware.store/Sites-Abc-Site/es_CL/Search-Show?q=mueble+colchon&sz=48",
+        "electrodomesticos": "/linea-blanca/electrodomesticos/?sz=48",
+        "hogar": "/dormitorio/?sz=48",
     },
     # Jumbo (Cencosud; Next.js App Router): solo vende electro pequeño y accesorios de tecnología.
     # Su búsqueda responde 404 a peticiones directas, así que se leen estas dos categorías (~50 por página).
@@ -2344,10 +2350,8 @@ class DirectStoreReader:
             url = f"{STORE_BASE['ripley']}/search/{q}"
         elif store_id == "paris":
             url = f"{STORE_BASE['paris']}/search?q={q}"
-        elif store_id == "abc":
-            url = f"{STORE_BASE['abc']}/on/demandware.store/Sites-Abc-Site/es_CL/Search-Show?q={q}&sz=48"
-        elif store_id == "sodimac":
-            url = f"{STORE_BASE['sodimac']}/sodimac-cl/search?Ntt={q}"
+        elif store_id in ("abc", "sodimac"):
+            return []   # su robots.txt excluye el buscador: se cubren con sus categorías
         elif store_id in ("jumbo", "santaisabel"):
             return []   # la búsqueda de Jumbo responde 404 a peticiones directas
         elif store_id in ("hp", "winpy", "spdigital"):
