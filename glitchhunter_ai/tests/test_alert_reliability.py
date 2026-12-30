@@ -56,7 +56,7 @@ def test_unverified_offer_notifies_once_when_verified_later(pipe, market):
     pipe.process_product(_tv(299990))
     pipe.telegram_dispatcher.send_alert.assert_not_called()
     market.return_value = SimpleNamespace(
-        is_fake_inflation=False, market_discount_pct=65.0, median_price=850000.0, median_normal_price=950000.0,
+        is_fake_inflation=False, market_discount_pct=67.0, median_price=900000.0, median_normal_price=950000.0,
         stores_count=3, match_method="solotodo", matched_model="QN65Q60",
     )
     assert pipe.process_product(_tv(299990)) is not None

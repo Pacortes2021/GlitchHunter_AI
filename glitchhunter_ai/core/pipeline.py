@@ -10,6 +10,7 @@ from collections import Counter, OrderedDict, deque
 from contextlib import contextmanager
 import logging
 import re
+import statistics
 import threading
 import time
 import uuid
@@ -242,6 +243,33 @@ console = Console()
 
 class PipelineBusyError(RuntimeError):
     """El cerrojo de procesamiento no se liberó a tiempo: la lectura no se procesó y conviene reintentarla."""
+
+
+UNIT_QTY_RE = re.compile(
+    r"\b(?:[a-z]\.)?(\d{2,4})\s*(?:mts?|metros?|m|unidades|unid|uds?|un|u|piezas|pzas?|pcs|hojas|rollos)\b", re.IGNORECASE
+)
+
+
+def _is_strong_error(best: float, reference: float, source: Optional[str] = None) -> bool:
+    """
+    Caída excepcional contra el precio real de referencia. La carga masiva solo se compara con el "antes" de la
+    tienda, así que exige el descuento extremo de una carga equivocada y no el de una liquidación.
+    """
+    from glitchhunter_ai.config import ERROR_MIN_DISCOUNT, ERROR_MIN_SAVINGS_CLP
+
+    savings = reference - best
+    minimum = max(ERROR_MIN_DISCOUNT, BULK_EXTREME_DISCOUNT) if source == "carga_masiva" else ERROR_MIN_DISCOUNT
+    return reference > 0 and savings >= ERROR_MIN_SAVINGS_CLP and savings / reference * 100.0 >= minimum
+
+
+def _is_bad_history(title: str, best: float, reference: float) -> bool:
+    """
+    True si el precio habitual no es comparable: absurdo (200 veces el actual) o el precio pasó del envase completo a la unidad: "Cadena 60 Mts" de $51.369 a $620 el metro.
+    Con menos de 20 unidades no se distingue de un cero faltante, así que no se descarta.
+    """
+    return best < reference * 0.005 or any(
+        int(qty) >= 20 and reference * 0.6 <= best * int(qty) <= reference * 1.5 for qty in UNIT_QTY_RE.findall(title)
+    )
 
 
 class OwnedLock:
@@ -774,6 +802,26 @@ class GlitchHuntingPipeline:
         if from_history:
             product = product.model_copy(update={"normal_price": float(math_eval.get("reference_price") or product.normal_price)})
 
+        # "Error de precio" es solo una caída excepcional contra el precio real: el resto se publica como oferta
+        if verified_drop and not is_simulated_test:
+            reference = float(product.normal_price or 0)
+            if has_hist_drop:
+                reference = float(baseline_price or 0)
+                if best_now > reference * 0.5:
+                    # La lectura actual ya está en el historial: no debe bajar el precio habitual
+                    past = list(hist_stats.get("prices_90d") or [])
+                    if len(past) > 1 and abs(past[-1] - best_now) < 1:
+                        past.pop()
+                    reference = float(statistics.median(past)) if past else float(hist_stats["median_90d"])
+                if _is_bad_history(product.title, best_now, reference):
+                    logger.debug(f"📏 [Historial no comparable] {product.title}: de ${reference:,.0f} a ${best_now:,.0f}. Omitido.")
+                    return None
+            elif has_mkt_drop:
+                reference = float(mkt_ref.median_price)
+            if not _is_strong_error(best_now, reference, evidence_source):
+                self._publish_verified_as_deal(product, reference, evidence_source, evidence_label, hist_stats)
+                return None
+
         # Modulación de confianza según Señal 1 (mercado)
         if market_inflation:
             confidence = max(20.0, confidence - 25.0)
@@ -1160,6 +1208,12 @@ class GlitchHuntingPipeline:
         from glitchhunter_ai.config import FEED_NOT_SEEN_HOURS
 
         try:
+            if not self.db.get_state("weak_errors_demoted_v1"):
+                logger.info(f"🏷️ [Canal] Errores de precio revisados con el criterio actual: {self.demote_weak_errors()}")
+                self.db.set_state("weak_errors_demoted_v1", "1")
+        except Exception as exc:
+            logger.warning(f"No se pudieron revisar los errores ya publicados: {exc}")
+        try:
             changed = self.db.refresh_feed_statuses(not_seen_hours=FEED_NOT_SEEN_HOURS)
         except Exception as exc:
             logger.warning(f"No se pudo revisar la vigencia de las publicaciones: {exc}")
@@ -1368,6 +1422,71 @@ class GlitchHuntingPipeline:
                 )
         except Exception as exc:
             logger.warning("No se pudo publicar la baja real de %s: %s", product.id, exc)
+
+    def _publish_verified_as_deal(
+        self, product: ProductItem, reference: float, source: str, label: str, hist_stats: Dict[str, Any],
+    ) -> None:
+        """Publica como 'Oferta' una rebaja con respaldo que no es lo bastante excepcional para ser un error."""
+        best = product.best_price
+        savings = reference - best
+        if savings <= 0:
+            return
+        discount = savings / reference * 100.0
+        row = self._build_deal_payload(
+            product.model_copy(update={"normal_price": reference}), discount, savings,
+            extra={
+                "verified_drop": True, "evidence_source": source, "evidence_label": label,
+                "baseline_30d": hist_stats.get("median_30d"), "baseline_90d": hist_stats.get("median_90d"),
+                "min_90d": hist_stats.get("min_90d"), "history_days": hist_stats.get("days_span"),
+            },
+        )
+        try:
+            self.db.publish_feed_offer(
+                kind="deal", product_id=product.id, store_id=product.store_id,
+                best_price=best, discount_pct=discount, payload=row,
+            )
+        except Exception as exc:
+            logger.warning("No se pudo publicar la oferta de %s: %s", product.id, exc)
+
+    def demote_weak_errors(self) -> Dict[str, int]:
+        """Aplica el criterio actual a los errores de precio ya publicados: pasa a oferta los comunes y retira los falsos."""
+        demoted, false_errors = [], []
+        for post in self.db.get_feed(limit=1_000_000, kind="glitch"):
+            payload = post.get("payload") or {}
+            product, verdict = payload.get("product") or {}, payload.get("verdict") or {}
+            best = float(post.get("best_price") or 0)
+            source = verdict.get("evidence_source")
+            b30 = float(verdict.get("baseline_30d") or 0)
+            reference = float(product.get("normal_price") or 0)
+            if source == "mercado":
+                reference = float(verdict.get("market_median_price") or reference)
+            elif source in (None, "historial_30d") and b30 > 0:
+                reference = b30
+            title = str(product.get("title") or "")
+            if (source == "historial_30d" and _is_bad_history(title, best, reference)) or (
+                source == "mercado" and PART_RE.search(title)   # repuesto comparado con el equipo completo
+            ):
+                false_errors.append(post["id"])
+                continue
+            if best <= 0 or _is_strong_error(best, reference, source):
+                continue
+            savings = max(0.0, reference - best)
+            discount = savings / reference * 100.0 if reference > 0 else 0.0
+            row = {k: product.get(k) for k in (
+                "store_id", "title", "brand", "seller", "category", "url", "image_url", "current_price", "card_price", "source",
+            )}
+            row.update({k: verdict[k] for k in (
+                "verified_drop", "evidence_source", "evidence_label", "baseline_30d", "baseline_90d", "min_90d", "history_days",
+            ) if verdict.get(k) is not None})
+            row.update({
+                "product_id": post["product_id"], "normal_price": reference,
+                "discount_pct": round(discount, 1), "savings_clp": round(savings, 0),
+                "price_seen_at": product.get("timestamp"),
+            })
+            demoted.append({"id": post["id"], "discount_pct": discount, "payload": row})
+        self.db.demote_feed_glitches(demoted)
+        self.db.withdraw_feed_offers(false_errors)
+        return {"ofertas": len(demoted), "retirados": len(false_errors)}
 
     def _publish_unverified_as_deal(self, product: ProductItem, discount_pct: float, savings_clp: float) -> None:
         """Publica como 'Oferta' un descuento ≥65% sin evidencia independiente (si pasa el filtro de calidad)."""
