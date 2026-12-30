@@ -339,6 +339,7 @@ button { cursor: pointer; }
   background: var(--accent-soft); color: var(--accent-ink); font-variant-numeric: tabular-nums;
 }
 .is-glitch .discount { background: var(--danger); color: #fff; }
+.discount.is-flat, .is-glitch .discount.is-flat { background: var(--surface-2); color: var(--muted); font-size: 16px; }
 .prices { display: flex; flex-direction: column; line-height: 1.2; }
 .price-now { font-size: 22px; font-weight: 800; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
 .price-before { font-size: 13px; color: var(--muted); }

@@ -399,6 +399,12 @@
     if (!discount && normal > 0 && best > 0) discount = ((normal - best) / normal) * 100;
     let savings = toNum(verdict.absolute_savings_clp);
     if (!savings) savings = Math.max(0, normal - best);
+    // Con historial propio, la rebaja es contra el precio habitual que vimos, no contra el "antes" de la tienda
+    const real = post.real_discount || null;
+    if (real) {
+      discount = toNum(real.discount_pct);
+      savings = toNum(real.savings_clp);
+    }
     const storeId = String(product.store_id || '');
     const storeName = (STORES[storeId] && STORES[storeId].name) || product.store_name || storeId || 'Tienda';
     return {
@@ -411,6 +417,7 @@
       best,
       current,
       normal,
+      real,
       hasCardPrice,
       createdAt: post.created_at || post.received_at,
       searchText: normalizeText(`${product.title || ''} ${storeName} ${product.category || ''}`)
@@ -465,7 +472,11 @@
     const evLabel = String(verdict.evidence_label || '');
     const redundantBulkLabel = evSource === 'carga_masiva' || (bulkCnt >= 4 && evLabel.includes('mismo precio exacto'));
 
-    if (b30 > 0 && d.best > 0 && d.best < b30 * 0.92) {
+    if (d.real && d.best >= b30 * 0.92) {
+      tags.push(d.discount < 1
+        ? '<span class="tag tag-neutral" title="En nuestro historial ya costaba lo mismo o menos">Mismo precio de siempre</span>'
+        : '<span class="tag tag-neutral" title="Está apenas bajo el precio que vimos los días previos">Baja menor</span>');
+    } else if (b30 > 0 && d.best > 0 && d.best < b30 * 0.92) {
       tags.push(`<span class="tag tag-verified" title="Respaldo histórico real en el radar">✓ Bajó vs su precio 30d (${escapeHtml(formatCLP(b30))})</span>`);
     } else if (mkt > 0 && mktStores >= 2 && d.best < mkt * 0.92) {
       tags.push(`<span class="tag tag-verified" title="Comparado con otras tiendas del mercado">✓ Más barato vs ${mktStores} tiendas</span>`);
@@ -531,6 +542,20 @@
       ? `<div class="price-note">Con tarjeta de la tienda · sin tarjeta ${formatCLP(d.current)}</div>`
       : '';
 
+    // Rebaja destacada: la real si hay historial; si no, la que declara la tienda, dicho así
+    const noDrop = d.real && d.discount < 1;
+    const discountHtml = noDrop
+      ? '<span class="discount is-flat">Sin baja</span>'
+      : `<span class="discount" aria-label="${d.discount}% de descuento">-${d.discount}%</span>`;
+    const beforeLabel = post.before_source === 'habitual' ? 'Habitual'
+      : post.before_source === 'otras_tiendas' ? 'En otras tiendas' : 'Antes, según la tienda';
+    const beforeHtml = d.real
+      ? `<span class="price-before" title="Mediana de los precios que vimos en los ${toNum(d.real.days)} días previos">Habitual ${noDrop ? formatCLP(d.real.reference) : `<s>${formatCLP(d.real.reference)}</s>`}</span>`
+      : `<span class="price-before">${beforeLabel} <s>${formatCLP(d.normal)}</s></span>`;
+    const storeClaimHtml = d.real && d.real.store_before
+      ? `<div class="price-note">La tienda dice: antes ${formatCLP(d.real.store_before)} (-${Math.round(toNum(d.real.store_discount_pct))}%)</div>`
+      : '';
+
     const voted = dealId ? state.votes[dealId] : undefined;
     const up = toNum(post.upvotes);
     const down = toNum(post.downvotes);
@@ -557,13 +582,14 @@
       </div>
       <div class="post-deal">
         <div class="price-row">
-          <span class="discount" aria-label="${d.discount}% de descuento">-${d.discount}%</span>
+          ${discountHtml}
           <div class="prices">
             <span class="price-now">${formatCLP(d.best)}</span>
-            <span class="price-before">Antes <s>${formatCLP(d.normal)}</s></span>
+            ${beforeHtml}
           </div>
-          <span class="savings">Ahorras ${formatCLP(d.savings)}</span>
+          ${noDrop ? '' : `<span class="savings">Ahorras ${formatCLP(d.savings)}</span>`}
         </div>
+        ${storeClaimHtml}
         ${priceNote}
         ${post.price_lag_label ? `<div class="price-note">🕒 ${escapeHtml(post.price_lag_label)}</div>` : ''}
         ${marketHtml}

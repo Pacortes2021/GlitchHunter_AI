@@ -39,6 +39,7 @@ MIN_SAVINGS_CLP = 10000.0
 MIN_BEST_PRICE_CLP = 3000.0
 PER_STORE_DEFAULT = 3
 SNAPSHOT_SIZE = 20
+FINALISTS = 1000        # publicaciones que se vuelven a puntuar con su historial previo
 LIST_ONLY_MAX_DISCOUNT = 60.0   # tope del descuento que solo respalda el precio tachado de la tienda
 
 
@@ -70,7 +71,11 @@ def score_post(post: Dict[str, Any], hist: Optional[Dict[str, float]] = None,
     discount = float(post.get("discount_pct") or verdict.get("discount_percentage") or 0)
     normal = float(product.get("normal_price") or 0)
     savings = float(verdict.get("absolute_savings_clp") or payload.get("savings_clp") or max(0.0, normal - best))
-    b30 = float(verdict.get("baseline_30d") or 0)
+    real = float((post.get("real_reference") or {}).get("price") or 0)
+    b30 = real or float(verdict.get("baseline_30d") or 0)
+    if b30 > 0 and best > 0:
+        # Con historial, la rebaja es la que vimos nosotros y no la que declara la tienda
+        discount, savings = max(0.0, (b30 - best) / b30 * 100.0), max(0.0, b30 - best)
     min90 = float(verdict.get("min_90d") or 0)
     ev_source = str(verdict.get("evidence_source") or payload.get("evidence_source") or "")
     reasons: List[str] = []
@@ -117,7 +122,7 @@ def score_post(post: Dict[str, Any], hist: Optional[Dict[str, float]] = None,
     if post.get("kind") == "glitch" and not cheap_outlet_bulk and not flat_baseline and verdict.get("verified_drop") is not False:
         score += 15.0
         reasons.append("Error de precio verificado")
-    if verdict.get("is_missing_zero") and not flat_baseline:
+    if verdict.get("is_missing_zero") and not flat_baseline and not (b30 > 0 and b30 < best * 5):
         score += 10.0
         reasons.append("Parece que le falta un cero")
     if payload.get("bulk_price_count") and not cheap_outlet_bulk and not flat_baseline:
@@ -250,6 +255,14 @@ class BestDealsCurator:
         code = extract_model_code(title)
         return references.get(reference_cache_key(title, code, str(post["store_id"]))) if code else None
 
+    def _score_all(self, posts: List[Dict[str, Any]], hist: Dict[str, Dict[str, float]],
+                   votes: Dict[str, Dict[str, int]], market: Dict[str, float]) -> List[Dict[str, Any]]:
+        for p in posts:
+            alert_id = (p.get("payload") or {}).get("alert_id")
+            v = votes.get(alert_id) or votes.get(p["product_id"])
+            p["best_score"], p["best_reasons"] = score_post(p, hist.get(p["product_id"]), v, self._market_price(p, market))
+        return sorted(posts, key=lambda p: (-p["best_score"], -float(p.get("discount_pct") or 0)))
+
     # --- ranking -------------------------------------------------------------------
     def rank(self, days: float = 7.0, limit: int = 20, per_store: int = PER_STORE_DEFAULT,
              only_active: bool = False, until: Optional[datetime] = None) -> List[Dict[str, Any]]:
@@ -272,14 +285,10 @@ class BestDealsCurator:
         hist = self._history([p["product_id"] for p in posts])
         votes = self._votes(posts)
         market = self._market_references()
-        scored = []
-        for p in posts:
-            alert_id = (p.get("payload") or {}).get("alert_id")
-            v = votes.get(alert_id) or votes.get(p["product_id"])
-            s, reasons = score_post(p, hist.get(p["product_id"]), v, self._market_price(p, market))
-            p["best_score"], p["best_reasons"] = s, reasons
-            scored.append(p)
-        scored.sort(key=lambda p: (-p["best_score"], -float(p.get("discount_pct") or 0)))
+        # Las mejores según la tienda se vuelven a puntuar con el precio habitual que vimos nosotros
+        scored = self._score_all(posts, hist, votes, market)
+        finalists = self.db.attach_real_references(scored[:max(FINALISTS, limit * 10)])
+        scored = self._score_all(finalists, hist, votes, market)
 
         picked: List[Dict[str, Any]] = []
         seen_products, seen_families = set(), set()

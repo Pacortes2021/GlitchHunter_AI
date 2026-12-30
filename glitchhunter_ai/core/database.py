@@ -92,6 +92,7 @@ def _best_price(data: Dict[str, Any]) -> float:
     return float(card) if card is not None and 0 < float(card) < current else current
 
 
+REAL_REFERENCE_MIN_DAYS = 3        # historial previo mínimo para decir cuál era el precio habitual
 MODEL_INDEX_SECONDS = 900.0        # cada cuánto se rehace el índice de modelos
 MODEL_INDEX_MIN_PRODUCTS = 20000   # con menos productos basta la búsqueda directa
 
@@ -1825,6 +1826,46 @@ class PriceDatabase:
                 LIMIT ?;
             """, (product_id, limit))
             return [dict(row) for row in cursor.fetchall()]
+
+    def attach_real_references(self, posts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        """
+        Agrega a cada publicación `real_reference`: la mediana de los precios que vimos en los 30 días
+        anteriores a publicarla, o None si no hay al menos REAL_REFERENCE_MIN_DAYS de historial previo.
+        """
+        with self.get_connection() as conn:
+            for post in posts:
+                if "real_reference" in post:
+                    continue
+                post["real_reference"] = None
+                try:
+                    published = datetime.fromisoformat(str(post.get("received_at") or "").replace("Z", "+00:00"))
+                except ValueError:
+                    continue
+                if published.tzinfo is not None:
+                    published = published.astimezone(timezone.utc).replace(tzinfo=None)
+                # La lectura que originó la publicación se guarda minutos antes: no es historial previo
+                rows = conn.execute(
+                    "SELECT price, timestamp FROM price_history "
+                    "WHERE product_id = ? AND timestamp >= ? AND timestamp < ? AND price > 0 ORDER BY timestamp;",
+                    (
+                        post.get("product_id"),
+                        (published - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),
+                        (published - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),
+                    ),
+                ).fetchall()
+                if len(rows) < 3:
+                    continue
+                try:
+                    first = datetime.strptime(str(rows[0]["timestamp"])[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
+                except ValueError:
+                    continue
+                days = (published - first).total_seconds() / 86400.0
+                if days >= REAL_REFERENCE_MIN_DAYS:
+                    post["real_reference"] = {
+                        "price": round(float(statistics.median(float(r["price"]) for r in rows)), 2),
+                        "days": int(days + 0.5),
+                    }
+        return posts
 
     def get_price_history_summary(self, product_id: str, days: int = 90) -> Dict[str, Any]:
         """
