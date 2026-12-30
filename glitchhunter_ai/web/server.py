@@ -74,8 +74,8 @@ from glitchhunter_ai.core.best_deals import BestDealsCurator
 from glitchhunter_ai.core.continuous_reader import ContinuousReader
 from glitchhunter_ai.core.forwarder import Forwarder
 from glitchhunter_ai.core.live_search import LiveSearch
-from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline
-from glitchhunter_ai.core.price_signals import _is_retail_price_point, active_event, is_odd_price, parse_event_windows, risk_tier
+from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline, PipelineBusyError
+from glitchhunter_ai.core.price_signals import _is_retail_price_point, active_event, is_odd_price, parse_event_windows, risk_tier, price_lag_label
 from glitchhunter_ai.core.store_health import global_store_health
 from glitchhunter_ai.notifications.telegram_bot import TelegramAlertDispatcher
 from glitchhunter_ai.notifications.telegram_feedback import TelegramFeedbackPoller
@@ -806,6 +806,11 @@ def format_feed_post(
     card["price_now"] = post.get("price_now")
     card["created_at"] = post["received_at"]
     card["received_at"] = post["received_at"]
+    if post["kind"] == "deal":
+        seen_at, source = payload.get("price_seen_at"), payload.get("source")
+    else:
+        seen_at, source = product.get("timestamp"), product.get("source")
+    card["price_lag_label"] = price_lag_label(seen_at, post["received_at"], source)
     return card
 
 
@@ -1028,7 +1033,13 @@ async def ingest_products(req: IngestRequest):
     store_id = req.store_id.lower()
     products = [p for p in req.products if p.store_id.lower() == store_id]
     loop = asyncio.get_running_loop()
-    alerts, fresh = await loop.run_in_executor(None, pipeline.process_store_products, store_id, products)
+    try:
+        # Menos que el tiempo de espera del reenvío (45 s): así recibe el 503 y conserva la lectura
+        alerts, fresh = await loop.run_in_executor(
+            None, lambda: pipeline.process_store_products(store_id, products, lock_timeout=30.0, raise_if_busy=True)
+        )
+    except PipelineBusyError as exc:
+        raise HTTPException(status_code=503, detail=str(exc))
     if products:
         global_store_health.record_scan(
             store_id=store_id,

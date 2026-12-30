@@ -31,6 +31,7 @@ try:
         CRITICAL_DISCOUNT_PERCENTAGE,
         MIN_ABSOLUTE_SAVINGS_CLP,
         MIN_DISCOUNT_PERCENTAGE,
+        MIN_HISTORY_DISCOUNT_PERCENTAGE,
         MISSING_ZERO_MIN_REFERENCE_CLP,
         MISSING_ZERO_RATIO_MAX,
         MISSING_ZERO_RATIO_MIN,
@@ -41,6 +42,7 @@ except ImportError:
         CRITICAL_DISCOUNT_PERCENTAGE,
         MIN_ABSOLUTE_SAVINGS_CLP,
         MIN_DISCOUNT_PERCENTAGE,
+        MIN_HISTORY_DISCOUNT_PERCENTAGE,
         MISSING_ZERO_MIN_REFERENCE_CLP,
         MISSING_ZERO_RATIO_MAX,
         MISSING_ZERO_RATIO_MIN,
@@ -64,6 +66,7 @@ class MathAnomalyDetector:
         missing_zero_ratio_min: float = MISSING_ZERO_RATIO_MIN,
         missing_zero_ratio_max: float = MISSING_ZERO_RATIO_MAX,
         missing_zero_min_reference: float = MISSING_ZERO_MIN_REFERENCE_CLP,
+        min_history_discount: float = MIN_HISTORY_DISCOUNT_PERCENTAGE,
     ) -> None:
         """
         Inicializa el detector con umbrales configurables.
@@ -76,6 +79,7 @@ class MathAnomalyDetector:
         """
         self.min_discount_percentage = float(min_discount_percentage)
         self.critical_discount_percentage = float(critical_discount_percentage)
+        self.min_history_discount = min(float(min_history_discount), self.min_discount_percentage)
         self.min_absolute_savings_clp = float(min_absolute_savings_clp)
         self.missing_zero_ratio_min = float(missing_zero_ratio_min)
         self.missing_zero_ratio_max = float(missing_zero_ratio_max)
@@ -282,7 +286,7 @@ class MathAnomalyDetector:
             has_baseline
             and discount_baseline is not None
             and savings_baseline is not None
-            and discount_baseline >= self.min_discount_percentage
+            and discount_baseline >= self.min_history_discount
             and savings_baseline >= self.min_absolute_savings_clp
         )
 
@@ -303,6 +307,8 @@ class MathAnomalyDetector:
             or ((meets_baseline_threshold or mz_baseline)
                 and not (meets_normal_threshold or mz_normal or mz_curr_normal)
                 and (discount_baseline or 0.0) > discount_normal)
+            # Precio tachado inflado: se muestra la rebaja real, no la que declara la tienda
+            or (meets_baseline_threshold and normal_price > float(baseline_price) * 1.4)
         )
         primary_discount = (discount_baseline or 0.0) if use_baseline else discount_normal
         primary_savings = (savings_baseline or 0.0) if use_baseline else savings_normal

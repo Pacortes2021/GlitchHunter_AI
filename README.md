@@ -4,7 +4,6 @@
 [![FastAPI](https://img.shields.io/badge/FastAPI-0.100+-green.svg)](https://fastapi.tiangolo.com)
 [![License: MIT](https://img.shields.io/badge/License-MIT-emerald.svg)](LICENSE)
 [![CI Tests Passing](https://github.com/Pacortes2021/GlitchHunter_AI/actions/workflows/ci.yml/badge.svg)](https://github.com/Pacortes2021/GlitchHunter_AI/actions)
-[![Tests Passing](https://img.shields.io/badge/pytest-101%20passed%20(100%25)-brightgreen.svg)](glitchhunter_ai/tests/)
 
 Plataforma agéntica y colaborativa de **monitoreo en tiempo real, evasión anti-bot TLS (curl_cffi), detección de anomalías de precios (glitches / bugs de digitación) y compras relámpago con modo Sniper 1-Clic** diseñada específicamente para el ecosistema de e-commerce y retail de Chile.
 
@@ -15,7 +14,7 @@ Plataforma agéntica y colaborativa de **monitoreo en tiempo real, evasión anti
 En eventos como **CyberDay, Black Friday** o en actualizaciones masivas de catálogos nocturnos, los retailers suelen cometer errores críticos de digitación:
 * **Missing Zero Bug (~10x):** Un producto de `$999.990` publicado accidentalmente a `$99.990` por la omisión de un cero.
 * **Liquidaciones Relámpago:** Descuentos reales sobre el 65% o 80% con stock muy limitado.
-* **La trampa de los accesorios:** Scrapers tradicionales confunden una funda o un vidrio templado de `$9.990` con el celular de `$1.000.000`. GlitchHunter cuenta con un **Filtro Semántico NLP** que descarta el 100% de estas trampas.
+* **La trampa de los accesorios:** Scrapers tradicionales confunden una funda o un vidrio templado de `$9.990` con el celular de `$1.000.000`. GlitchHunter cuenta con un **Filtro Semántico NLP** que descarta la gran mayoría de estas trampas (es un filtro por reglas: puede fallar con títulos ambiguos).
 * **La trampa de la inflación previa (Cyber Bait):** Tiendas que suben un producto de `$100.000` a `$300.000` antes de CyberDay para simular un "66% de descuento". Nuestro **Verificador de Inflación** analiza la mediana de 30 días y rechaza el falso descuento.
 
 ---
@@ -130,7 +129,7 @@ GlitchHunter AI viene integrado con [ntfy](https://ntfy.sh), una app open source
 
 ### ⚡ Modo Híbrido: Agregadores + Lectura Directa
 
-Falabella, Ripley, Paris y Líder se cubren a través de agregadores (SoloTodo / Knasta), cuyos precios llegan con **~40 minutos de retraso**. Para no perder errores de precio que duran minutos, Falabella y Ripley también se leen **directamente desde la tienda**:
+Falabella, Ripley, Paris y Líder se cubren a través de agregadores (SoloTodo / Knasta), cuyos precios llegan con **varias horas de retraso** (cada aviso indica a qué hora se vio el precio). Para no perder errores de precio que duran minutos, Falabella y Ripley también se leen **directamente desde la tienda**:
 
 | Función | Variable | Qué hace |
 |---|---|---|
@@ -144,7 +143,7 @@ Si una tienda responde 403/429, muestra una verificación anti-bot o deja de ent
 
 ## 🧪 Ejecución de Pruebas Automatizadas
 
-El proyecto cuenta con **101 pruebas unitarias e integrales** con 100% de éxito:
+La suite de pruebas unitarias e integrales corre sin conexión a las tiendas y se ejecuta en cada cambio (GitHub Actions):
 
 ```bash
 python3 run.py test
@@ -179,7 +178,7 @@ Cubre:
 ¡Buscamos colaboradores! Si quieres aportar al proyecto, revisa [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ### Áreas prioritarias de desarrollo (Roadmap):
-1. **Nuevos Scrapers de Retail:** Sumar tiendas como Abcdin, Hites, Sodimac, Easy o Corona.
+1. **Nuevos Scrapers de Retail:** Sumar tiendas como Corona, KDTEC, Centrale o NotebookStore.
 2. **Auto-Checkout Bot (Headless Browser):** Módulo opcional con Playwright/Selenium para agregar automáticamente al carrito productos con glitches antes de que se agoten.
 3. **Bot de Discord:** Crear un webhook o bot interactivo con comandos `/ofertas` y `/glitches`.
 4. **Machine Learning Predictivo:** Entrenar un modelo ligero (LightGBM o HuggingFace Transformers) para predecir la probabilidad de que una tienda cancele o despache la compra.

@@ -2,7 +2,7 @@
 Lectura Directa de Tiendas (Falabella y Ripley) para el Modo Híbrido.
 
 Los agregadores (SoloTodo / Knasta) cubren todo el catálogo, pero sus precios llegan con
-~40 minutos de retraso. Este lector consulta directamente las páginas de la tienda
+varias horas de retraso. Este lector consulta directamente las páginas de la tienda
 (datos Next.js en __NEXT_DATA__) para:
   1. Escanear con mayor frecuencia lo prioritario (términos de la watchlist y categorías elegidas).
   2. Confirmar en tiempo real un candidato detectado vía agregador antes de alertar.
@@ -24,6 +24,7 @@ from typing import Any, Callable, Dict, List, Optional
 
 from glitchhunter_ai.core.categories import OTHER_CATEGORY, classify_category
 from glitchhunter_ai.core.models import ProductItem
+from glitchhunter_ai.scrapers.html_stores import HTML_STORES
 from glitchhunter_ai.scrapers.product_ids import canonical_product_id, ripley_id_from_parent
 from glitchhunter_ai.scrapers.stealth_client import default_stealth_client
 
@@ -204,6 +205,9 @@ MAGENTO_STORES: Dict[str, tuple] = {
     "todomoda": ("Todo Moda", "https://cl.todomoda.com", "otros", ('/sale.html', '/accesorios.html')),
     "kliper": ("Kliper", "https://www.kliper.cl", "otros", ('/ofertas', '/hombre', '/mujer')),
 }
+# Tiendas cuyo robots.txt prohíbe las direcciones con parámetros ("Disallow: /*?") y responden 403 a ellas:
+# se lee solo la primera página de cada sección, sin parámetros, que sí está permitida.
+MAGENTO_PLAIN_URL_STORES = {"potros", "mcgregor", "kotting", "kannu", "jayson"}
 MAGENTO_PAGE_SIZE = 36
 MAGENTO_PAGES_PER_CYCLE = 2
 
@@ -235,12 +239,17 @@ VTEX_PAGES_PER_CYCLE = 4     # 200 productos por tienda y ciclo
 # de ofertas (Magento, Santa Isabel). Así un descuento grande aparece en minutos, no en horas.
 VTEX_HOT_ORDER = "OrderByBestDiscountDESC"
 VTEX_HOT_MAX_OFFSET = 200    # rota las primeras 4 páginas (200 productos) de mayor descuento
+# Tiendas de html_stores.py
+HTML_PAGES_PER_CYCLE = 3
+HTML_HOT_MAX_PAGES = 3
+HTML_MAX_PAGES = 200
+HTML_MIN_NEW_PER_PAGE = 4    # con menos productos nuevos, la sección terminó
 CATEGORY_MAX_PAGES = 12      # rota hasta 12 páginas por categoría en grandes tiendas
 BIG_HOT_MAX_PAGES = 3        # rota hasta 3 páginas por sección en el carril rápido de grandes tiendas
 
 DIRECT_STORES = (
     ("falabella", "ripley", "paris", "abc", "jumbo", "santaisabel", "hp", "winpy", "sodimac", "pcfactory", "spdigital")
-    + tuple(VTEX_STORES) + tuple(SHOPIFY_STORES) + tuple(MAGENTO_STORES)
+    + tuple(VTEX_STORES) + tuple(SHOPIFY_STORES) + tuple(MAGENTO_STORES) + tuple(HTML_STORES)
 )
 
 # Secciones de ofertas: el carril rápido de una tienda Magento relee su primera sección solo si es una de estas
@@ -255,7 +264,7 @@ _SHOPIFY_SALE_RE = re.compile(
 
 def supports_live_search(store_id: str) -> bool:
     """Tiendas cuyo buscador propio se puede consultar (DirectStoreReader.search devuelve resultados)."""
-    return (store_id in VTEX_STORES or store_id in MAGENTO_STORES
+    return (store_id in VTEX_STORES or (store_id in MAGENTO_STORES and store_id not in MAGENTO_PLAIN_URL_STORES)
             or store_id in ("falabella", "ripley", "paris", "abc", "sodimac", "pcfactory"))
 
 
@@ -289,12 +298,7 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
         ("audio", "/falabella-cl/category/cat2005/Audio?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("smartwatch", "/falabella-cl/category/cat4290063/SmartWatch?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("linea_blanca", "/falabella-cl/category/cat3205/Refrigeradores?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("electrodomesticos", "/falabella-cl/category/cat2034/Electrodomesticos-Cocina?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("monitores", "/falabella-cl/category/cat2062/Monitores?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/falabella-cl/category/cat1005/Dormitorio?f.range.derived.variant.discount=50%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/falabella-cl/category/cat1008/Muebles?f.range.derived.variant.discount=50%25+dcto+y+m%C3%A1s"),
-        ("vestuario", "/falabella-cl/category/cat2083/Zapatillas?f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
-        ("deportes", "/falabella-cl/category/cat2036/Fitness?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
     ),
     "ripley": (
         ("tecnologia", "/outlet/tecno"),
@@ -333,9 +337,6 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
     "sodimac": (
         ("televisores", "/sodimac-cl/lista/cat7190148/Smart-TV?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
         ("audio", "/sodimac-cl/lista/cat2005/Audio?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("electrodomesticos", "/sodimac-cl/lista/cat2034/Electrodomesticos-Cocina?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat1008/Muebles?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat1005/Dormitorio?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
         ("hogar", "/sodimac-cl/lista/cat01/Cocina-y-Bano?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
         ("hogar", "/sodimac-cl/lista/cat2079/Parrillas-y-accesorios?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
     ),
@@ -347,6 +348,64 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
     ),
 }
 
+# Orden "menor precio primero" en categorías caras: un televisor de $35.999 (le falta un cero) aparece
+# primero aunque la tienda no muestre rebaja. Basta la primera página de cada una.
+_FALABELLA_1P = "f.derived.variant.sellerId_popularBrand=FALABELLA+Y+MEJORES+MARCAS&"
+_FALABELLA_ASC = "sortBy=derived.price.search%2Casc"
+CHEAPEST_FIRST_SECTIONS: Dict[str, tuple] = {
+    "falabella": (
+        ("televisores", f"/falabella-cl/category/cat7190148/Smart-TV?{_FALABELLA_1P}{_FALABELLA_ASC}"),
+        ("notebooks", f"/falabella-cl/category/cat70057/Notebooks?{_FALABELLA_1P}{_FALABELLA_ASC}"),
+        ("smartphones", f"/falabella-cl/category/cat720161/Smartphones?{_FALABELLA_1P}{_FALABELLA_ASC}"),
+        ("linea_blanca", f"/falabella-cl/category/cat3205/Refrigeradores?{_FALABELLA_1P}{_FALABELLA_ASC}"),
+        ("monitores", f"/falabella-cl/category/cat2062/Monitores?{_FALABELLA_1P}{_FALABELLA_ASC}"),
+    ),
+    # Sodimac no: su robots.txt excluye las páginas con sortBy
+    # Paris: grupos de su catálogo
+    "paris": (
+        ("televisores", "elcTvPulgadas"),
+        ("notebooks", "tecCompNotebooks"),
+        ("smartphones", "tecCelSmartphones"),
+    ),
+}
+
+# Mayores descuentos de departamentos completos. Falabella y Sodimac no ordenan por descuento, pero sí filtran
+# por tramo. Falabella parte por los más caros (mayor ahorro), de la tienda y marcas oficiales; de los vendedores
+# externos solo se leen los descuentos extremos de tecnología y electro. En Sodimac, solo lo que vende Sodimac:
+# lo de terceros es el mismo catálogo de Falabella. (categoría, ruta, páginas)
+def _discount_filter(pct: int) -> str:
+    return f"f.range.derived.variant.discount={pct}%25+dcto+y+m%C3%A1s"
+
+
+_FALABELLA_DESC = "&sortBy=derived.price.search%2Cdesc"
+_FAL = "/falabella-cl/category/"
+_SOD = "/sodimac-cl/lista/"
+_FALABELLA_OWN = "f.derived.variant.sellerId=FALABELLA&"
+_SODIMAC_1P = "f.derived.variant.sellerId=SODIMAC&"
+TOP_DISCOUNT_SECTIONS: Dict[str, tuple] = {
+    "falabella": (
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_discount_filter(70)}{_FALABELLA_DESC}", 5),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_discount_filter(70)}{_FALABELLA_DESC}", 2),
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 1),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 1),
+        ("tecnologia", f"{_FAL}cat7090034/Tecnologia?{_FALABELLA_1P}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("electrodomesticos", f"{_FAL}cat16510006/Electrohogar?{_FALABELLA_1P}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("deportes", f"{_FAL}cat2036/Fitness?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 2),
+        ("hogar", f"{_FAL}cat1008/Muebles?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("hogar", f"{_FAL}cat1005/Dormitorio?{_FALABELLA_OWN}{_discount_filter(50)}{_FALABELLA_DESC}", 4),
+        ("vestuario", f"{_FAL}cat2083/Zapatillas?{_FALABELLA_1P}{_discount_filter(60)}{_FALABELLA_DESC}", 2),
+    ),
+    "sodimac": (
+        ("tecnologia", f"{_SOD}cat7090034/Tecnologia?{_SODIMAC_1P}{_discount_filter(30)}", 1),
+        ("electrodomesticos", f"{_SOD}cat16510006/Electrohogar?{_SODIMAC_1P}{_discount_filter(30)}", 7),
+        ("herramientas", f"{_SOD}cat18320014/Herramientas-electricas-e-inalambricas?{_SODIMAC_1P}{_discount_filter(30)}", 2),
+        ("hogar", f"{_SOD}CATG10503/Terrazas?{_SODIMAC_1P}{_discount_filter(30)}", 4),
+        ("hogar", f"{_SOD}cat1008/Muebles?{_SODIMAC_1P}{_discount_filter(50)}", 5),
+        ("hogar", f"{_SOD}cat1005/Dormitorio?{_SODIMAC_1P}{_discount_filter(50)}", 7),
+    ),
+}
+LISTING_FULL_PAGE = 40   # con menos productos es la última página de la sección
+
 PARIS_CNSTRC_BASE = "https://ac.cnstrc.com/browse/group_id"
 PARIS_CNSTRC_KEY = "key_8pjkPsSkEsJHKgxR"
 PARIS_CNSTRC_STOCK_COMUNAS = (
@@ -356,7 +415,7 @@ PARIS_CNSTRC_HOT_GROUPS: Tuple[Tuple[str, str, bool], ...] = (
     ("tecnologia", "tecOfertastecnologia", False),
     ("smartphones", "tecCelSmartphones", True),
     ("notebooks", "tecCompNotebooks", True),
-    ("televisores", "elcTelevisionSmartTV", True),
+    ("televisores", "elcTvPulgadas", True),
     ("consolas", "tecConsolas", True),
     ("gaming", "tecGamers", True),
     ("audio", "elcAudio-1", True),
@@ -369,7 +428,7 @@ PARIS_CNSTRC_HOT_GROUPS: Tuple[Tuple[str, str, bool], ...] = (
 PARIS_CNSTRC_CATEGORY_GROUPS: Dict[str, str] = {
     "smartphones": "tecCelSmartphones",
     "notebooks": "tecCompNotebooks",
-    "televisores": "elcTelevisionSmartTV",
+    "televisores": "elcTvPulgadas",
     "consolas": "tecConsolas",
     "linea_blanca": "TodosLineaBlanca",
     "audio": "elcAudio-1",
@@ -388,11 +447,12 @@ HOT_LANE_STORES = (
     tuple(BIG_STORE_HOT_SECTIONS)
     + tuple(VTEX_STORES)
     + tuple(s for s in MAGENTO_STORES if magento_has_sale_section(s))
+    + tuple(s for s, cfg in HTML_STORES.items() if cfg.offers)
     + ("santaisabel",)
 )
 # Tiendas con recorrido de catálogo propio (las demás solo leen la watchlist y las categorías)
 CATALOG_STORES = (
-    ("santaisabel", "pcfactory", "spdigital") + tuple(VTEX_STORES) + tuple(MAGENTO_STORES)
+    ("santaisabel", "pcfactory", "spdigital") + tuple(VTEX_STORES) + tuple(MAGENTO_STORES) + tuple(HTML_STORES)
 )
 
 # PC Factory expone una API JSON pública (la que usa su propio sitio): búsqueda, catálogo completo
@@ -427,6 +487,7 @@ STORE_NAMES = {
     **{sid: cfg[0] for sid, cfg in VTEX_STORES.items()},
     **{sid: cfg[0] for sid, cfg in SHOPIFY_STORES.items()},
     **{sid: cfg[0] for sid, cfg in MAGENTO_STORES.items()},
+    **{sid: cfg.name for sid, cfg in HTML_STORES.items()},
 }
 STORE_BASE = {
     "falabella": "https://www.falabella.com",
@@ -439,6 +500,7 @@ STORE_BASE = {
     **{sid: cfg[1] for sid, cfg in VTEX_STORES.items()},
     **{sid: cfg[1] for sid, cfg in SHOPIFY_STORES.items()},
     **{sid: cfg[1] for sid, cfg in MAGENTO_STORES.items()},
+    **{sid: cfg.base for sid, cfg in HTML_STORES.items()},
     "sodimac": "https://www.sodimac.cl",
     "pcfactory": "https://www.pcfactory.cl",
     "spdigital": "https://www.spdigital.cl",
@@ -649,7 +711,7 @@ def parse_falabella_listing(html: str, category_hint: str = "tecnologia") -> Lis
         url = raw.get("url") or ""
         pid = canonical_product_id("falabella", url)
         current, normal, card = _falabella_prices(raw.get("prices"))
-        if not title or not pid or current <= 0:
+        if not title or not pid or current <= 0 or title.lower().startswith("no vendible"):
             continue
         media = raw.get("mediaUrls") or []
         brand = str(raw.get("brand") or "").strip() or None
@@ -1512,10 +1574,15 @@ class DirectStoreReader:
         self._catalog_pages: Dict[str, int] = {}
         self._vtex_hot_cursor: Dict[str, int] = {}
         self._big_hot_cursor: Dict[str, tuple] = {}
+        self._cheapest_cursor: Dict[str, int] = {}
+        self._top_cursor: Dict[str, tuple] = {}
+        self._hot_turn: Dict[str, int] = {}
         self._category_cursor: Dict[tuple, int] = {}
         self._category_prev_ids: Dict[tuple, set] = {}
         self._magento_cursor: Dict[str, tuple] = {}
         self._magento_page_size: Dict[str, int] = {}   # productos por página que entrega cada tienda
+        self._html_hot_cursor: Dict[str, int] = {}
+        self._html_seen: Dict[str, set] = {}   # IDs ya vistos de la sección en curso (detecta su final)
         self._empty_page: Dict[str, bool] = {}         # la última página pedida respondió sin productos
         self._santaisabel_seen: set = set()       # IDs de la sección en curso (detecta la última página)
         self._shopify_lock = threading.Lock()
@@ -1630,6 +1697,8 @@ class DirectStoreReader:
         if lane == "hot" and not magento_has_sale_section(store_id):
             return items
         section_idx, page = self._magento_cursor.get(store_id, (0, 1))
+        if store_id in MAGENTO_PLAIN_URL_STORES:
+            return self._magento_plain_section(store_id, 0 if lane == "hot" else section_idx, advance=lane != "hot")
         if lane == "hot" or (lane == "both" and (section_idx % len(sections), page) != (0, 1)):
             # Carril rápido: la primera sección (ofertas/sale en la mayoría) se relee en cada ciclo
             html = self._get_html(store_id, f"{base}{sections[0]}?product_list_limit={MAGENTO_PAGE_SIZE}&p=1")
@@ -1674,6 +1743,118 @@ class DirectStoreReader:
                 page += 1
         self._magento_cursor[store_id] = (section_idx, page)
         return items
+
+    def _magento_plain_section(self, store_id: str, section_idx: int, advance: bool) -> List[ProductItem]:
+        """Primera página de una sección, sin parámetros en la dirección (ver MAGENTO_PLAIN_URL_STORES)."""
+        _, base, _, sections = MAGENTO_STORES[store_id]
+        html = self._get_html(store_id, f"{base}{sections[section_idx % len(sections)]}")
+        if html is None:
+            return []
+        try:
+            items = parse_magento_listing(store_id, html)[0]
+        except (BlockedError, ValueError, KeyError) as exc:
+            self.backoff.record_block(store_id, f"formato inesperado: {exc}")
+            return []
+        self.backoff.record_success(store_id)
+        if advance:
+            self._magento_cursor[store_id] = ((section_idx + 1) % len(sections), 1)
+        return items
+
+    # --- Tiendas leídas desde sus listados web (html_stores.py) ------------------
+    def _html_soup(self, store_id: str, url: str) -> Optional[Any]:
+        """Página ya interpretada, o None. Una página sin productos no pausa la tienda: puede ser el final."""
+        from bs4 import BeautifulSoup
+
+        self._empty_page[store_id] = False
+        if self.backoff.is_paused(store_id):
+            return None
+        try:
+            resp = self.client.get(url, timeout=max(self.timeout, 20.0))
+        except Exception as exc:
+            logger.debug("Error de red en lectura directa de %s: %s", store_id, exc)
+            return None
+        status = getattr(resp, "status_code", 0)
+        html = resp.text or ""
+        if status in (403, 429):
+            self.backoff.record_block(store_id, f"HTTP {status}")
+            return None
+        if status == 404:
+            self._empty_page[store_id] = True   # Easy responde 404 pasada la última página
+            return None
+        if status != 200:
+            return None
+        return BeautifulSoup(html, "html.parser")
+
+    def _html_items(self, store_id: str, rows: List[Dict[str, Any]]) -> List[ProductItem]:
+        store = HTML_STORES[store_id]
+        items: Dict[str, ProductItem] = {}
+        now = datetime.now(timezone.utc)
+        for row in rows:
+            url = urllib.parse.urljoin(store.base, row["url"] or "").split("?")[0]
+            pid = canonical_product_id(store_id, url)
+            current = row["current"]
+            if not pid or pid in items or not row["title"] or current <= 0:
+                continue
+            card = row["card"] if 0 < row["card"] < current else None
+            image = urllib.parse.urljoin(store.base, row["image"]) if row["image"] else None
+            items[pid] = ProductItem(
+                id=pid, store_id=store_id, store_name=store.name, title=row["title"],
+                category=_infer_category(row["title"], store.category), current_price=current,
+                normal_price=max(row["normal"], current), card_price=card, url=url, image_url=image,
+                in_stock=row["in_stock"], timestamp=now, source="direct",
+            )
+        return list(items.values())
+
+    def _html_page(self, store_id: str, section: str, page: int) -> Optional[List[ProductItem]]:
+        """Productos de una página del listado; [] si ya no hay más y None si la tienda no respondió."""
+        store = HTML_STORES[store_id]
+        soup = self._html_soup(store_id, store.page_url(section, page))
+        if soup is None:
+            return [] if self._empty_page.get(store_id) else None
+        items = self._html_items(store_id, store.listing(soup))
+        if items:
+            self.backoff.record_success(store_id)
+        elif page == 1:
+            # La primera página de una sección siempre trae productos: es una verificación o cambió el formato
+            text = str(soup)[:20000].lower()
+            challenged = any(m in text for m in _BOT_CHALLENGE_MARKERS)
+            self.backoff.record_block(store_id, "verificación anti-bot" if challenged else "página sin productos")
+            return None
+        return items
+
+    def _html_hot(self, store_id: str) -> List[ProductItem]:
+        """Sección de ofertas: una página por lectura, rotando las primeras HTML_HOT_MAX_PAGES."""
+        section = HTML_STORES[store_id].offers
+        if not section:
+            return []
+        page = self._html_hot_cursor.get(store_id, 1)
+        items = self._html_page(store_id, section, page)
+        if items is None:
+            return []
+        self._html_hot_cursor[store_id] = page + 1 if items and page < HTML_HOT_MAX_PAGES else 1
+        return items
+
+    def _html_catalog_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguientes páginas del recorrido de las secciones (cursor: sección y página)."""
+        sections = HTML_STORES[store_id].sections
+        section_idx, page = self._magento_cursor.get(store_id, (0, 1))
+        collected: List[ProductItem] = []
+        for _ in range(HTML_PAGES_PER_CYCLE):
+            items = self._html_page(store_id, sections[section_idx % len(sections)], page)
+            if items is None:
+                break
+            # Pasado el final, algunas tiendas repiten la última página o dejan solo los recomendados
+            seen = self._html_seen.setdefault(store_id, set()) if page > 1 else set()
+            fresh = [p for p in items if p.id not in seen]
+            collected.extend(fresh)
+            if len(fresh) < HTML_MIN_NEW_PER_PAGE or page >= HTML_MAX_PAGES:
+                section_idx, page = (section_idx + 1) % len(sections), 1
+                self._html_seen[store_id] = set()
+            else:
+                self._html_seen[store_id] = seen | {p.id for p in fresh}
+                page += 1
+        self._magento_cursor[store_id] = (section_idx, page)
+        return collected
 
     # --- Tiendas Shopify (/products.json) ---------------------------------------
     def _shopify_get(self, store_id: str, path: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
@@ -1876,6 +2057,7 @@ class DirectStoreReader:
         page: int = 1,
         sort_by: str = "best-discount",
         only_1p: bool = False,
+        sort_order: str = "descending",
     ) -> List[ProductItem]:
         """Consulta el backend Constructor.io de Paris (100 productos en stock por página)."""
         if self.backoff.is_paused("paris"):
@@ -1885,7 +2067,7 @@ class DirectStoreReader:
             ("num_results_per_page", 100),
             ("page", max(1, int(page))),
             ("sort_by", sort_by),
-            ("sort_order", "descending"),
+            ("sort_order", sort_order),
         ]
         for comuna in PARIS_CNSTRC_STOCK_COMUNAS:
             params.append(("filters[stockLevelForServiceableComunas]", comuna))
@@ -1946,14 +2128,54 @@ class DirectStoreReader:
             self._big_hot_cursor[store_id] = ((sec_idx + 1) % len(sections), 1)
         return items
 
+    def _cheapest_first_slice(self, store_id: str) -> List[ProductItem]:
+        """Primera página, de menor a mayor precio, de la siguiente categoría cara de la tienda."""
+        sections = CHEAPEST_FIRST_SECTIONS.get(store_id) or ()
+        if not sections or self.backoff.is_paused(store_id):
+            return []
+        idx = self._cheapest_cursor.get(store_id, 0) % len(sections)
+        self._cheapest_cursor[store_id] = idx + 1
+        cat_hint, target = sections[idx]
+        if store_id == "paris":
+            if not self._use_paris_cnstrc():
+                return []
+            return self._paris_cnstrc_query(target, cat_hint, sort_by="price", sort_order="ascending", only_1p=True)
+        return self._listing(store_id, STORE_BASE[store_id] + target, cat_hint, tolerant=True)
+
+    def _top_discount_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguiente página de los mayores descuentos por departamento de la tienda."""
+        sections = TOP_DISCOUNT_SECTIONS[store_id]
+        idx, page = self._top_cursor.get(store_id, (0, 1))
+        cat_hint, path, max_pages = sections[idx % len(sections)]
+        url = self._paginated_listing_url(store_id, STORE_BASE[store_id] + path, page)
+        items = self._listing(store_id, url, cat_hint, tolerant=True)
+        if len(items) >= LISTING_FULL_PAGE and page < max_pages:
+            self._top_cursor[store_id] = (idx, page + 1)
+        else:
+            self._top_cursor[store_id] = ((idx + 1) % len(sections), 1)
+        return items
+
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
         """Carril rápido: una petición a lo que más cambia (mejor descuento u ofertas) de la tienda."""
         if store_id in BIG_STORE_HOT_SECTIONS:
-            return self._big_store_hot_slice(store_id)
+            if store_id in TOP_DISCOUNT_SECTIONS:
+                # Mismas dos peticiones por turno: mayores descuentos, y las demás secciones alternadas
+                items = self._top_discount_slice(store_id)
+                turn = self._hot_turn.get(store_id, 0)
+                self._hot_turn[store_id] = turn + 1
+                cheapest_turn = turn % 3 == 2 and store_id in CHEAPEST_FIRST_SECTIONS
+                extra = self._cheapest_first_slice(store_id) if cheapest_turn else self._big_store_hot_slice(store_id)
+            else:
+                items = self._big_store_hot_slice(store_id)
+                extra = self._cheapest_first_slice(store_id)
+            seen = {p.id for p in items}
+            return items + [p for p in extra if p.id not in seen]
         if store_id in VTEX_STORES:
             return self._vtex_catalog_slice(store_id, 0, lane="hot")
         if store_id in MAGENTO_STORES:
             return self._magento_catalog_slice(store_id, lane="hot")
+        if store_id in HTML_STORES:
+            return self._html_hot(store_id)
         if store_id == "santaisabel":
             return self._santaisabel_catalog_slice(lane="hot")
         return []
@@ -1964,6 +2186,8 @@ class DirectStoreReader:
             return self._vtex_catalog_slice(store_id, min(pages, VTEX_PAGES_PER_CYCLE), lane="deep")
         if store_id in MAGENTO_STORES:
             return self._magento_catalog_slice(store_id, lane="deep")
+        if store_id in HTML_STORES:
+            return self._html_catalog_slice(store_id)
         if store_id == "santaisabel":
             return self._santaisabel_catalog_slice(lane="deep")
         if store_id in SHOPIFY_STORES:
@@ -1981,6 +2205,8 @@ class DirectStoreReader:
             return self._shopify_catalog_slice(store_id)
         if store_id in MAGENTO_STORES:
             return self._magento_catalog_slice(store_id)
+        if store_id in HTML_STORES:
+            return self._html_catalog_slice(store_id)
         if store_id == "spdigital":
             return self._spdigital_catalog_slice()
         if store_id == "santaisabel":
@@ -2128,6 +2354,8 @@ class DirectStoreReader:
             return []   # catálogos chicos: basta con las categorías
         elif store_id in SHOPIFY_STORES:
             return []   # cada petición cuenta para el freno de Shopify: basta con el catálogo rotativo
+        elif store_id in MAGENTO_PLAIN_URL_STORES:
+            return []   # su robots.txt no permite direcciones con parámetros, como las del buscador
         elif store_id in MAGENTO_STORES:
             url = f"{MAGENTO_STORES[store_id][1]}/catalogsearch/result/?q={q}&product_list_limit={MAGENTO_PAGE_SIZE}"
             html = self._get_html(store_id, url, allow_empty=True)   # sin resultados no es un bloqueo
@@ -2174,6 +2402,11 @@ class DirectStoreReader:
             except (BlockedError, ValueError, KeyError) as exc:
                 self.backoff.record_block(store_id, f"formato inesperado: {exc}")
                 return None
+        if store_id in HTML_STORES:
+            soup = self._html_soup(store_id, url)
+            rows = [{**HTML_STORES[store_id].product(soup), "url": url}] if soup is not None else []
+            items = self._html_items(store_id, rows)
+            return items[0] if items else None
         if store_id not in PRODUCT_PARSERS:
             return None
         html = self._get_html(store_id, url)

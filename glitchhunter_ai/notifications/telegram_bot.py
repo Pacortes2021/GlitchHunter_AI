@@ -37,6 +37,7 @@ except ImportError:
         config = None
 
 try:
+    from glitchhunter_ai.core.price_signals import price_lag_label
     from glitchhunter_ai.core.models import (
         GlitchAlert,
         GlitchSeverity,
@@ -46,6 +47,7 @@ try:
         TelegramAlertPayload,
     )
 except ImportError:
+    from core.price_signals import price_lag_label
     from core.models import (
         GlitchAlert,
         GlitchSeverity,
@@ -217,6 +219,9 @@ class TelegramAlertDispatcher:
         if getattr(alert, "market_median_price", None):
             match_str = f" por {alert.market_matched_model}" if alert.market_matched_model else (" vía SoloTodo" if alert.market_match_method == "solotodo" else "")
             lines.append(f"🌐 **Ref. Mercado:** ${alert.market_median_price:,.0f} CLP ({alert.market_stores_count} tiendas{match_str})".replace(",", "."))
+        lag = price_lag_label(product.timestamp, source=product.source)
+        if lag:
+            lines.append(f"🕒 {lag}")
         lines.extend([
             "",
             "⚠️ *Aviso de stock limitado. Comprar antes de corrección manual del retailer.*",
@@ -256,6 +261,9 @@ class TelegramAlertDispatcher:
         if getattr(alert, "market_median_price", None):
             match_str = f" por {html.escape(str(alert.market_matched_model))}" if alert.market_matched_model else (" vía SoloTodo" if alert.market_match_method == "solotodo" else "")
             lines.append(f"🌐 <b>Ref. Mercado:</b> ${alert.market_median_price:,.0f} CLP ({alert.market_stores_count} tiendas{match_str})".replace(",", "."))
+        lag = price_lag_label(product.timestamp, source=product.source)
+        if lag:
+            lines.append(f"🕒 {html.escape(lag)}")
         lines.extend([
             "",
             "⚠️ <i>Aviso de stock limitado. Comprar antes de corrección manual del retailer.</i>",

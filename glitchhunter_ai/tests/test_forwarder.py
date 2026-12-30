@@ -29,7 +29,7 @@ class _FakePost:
 
 
 def test_forwarder_sends_retries_and_drops_rejected():
-    post = _FakePost([200, OSError("túnel caído"), 503, 200, 401])
+    post = _FakePost([200, OSError("túnel caído"), 503, 200, 422])
     fw = Forwarder("http://127.0.0.1:8090/", "clave", post=post, sleep=lambda s: None)
     fw.submit("ripley", [_product("ripley-1")])
     assert fw.send_one() and fw.pending() == 0
@@ -43,7 +43,7 @@ def test_forwarder_sends_retries_and_drops_rejected():
     assert fw.send_one() and fw.pending() == 0 and fw.sent == 2
 
     fw.submit("paris", [_product("paris-2", store="paris")])
-    assert fw.send_one() and fw.pending() == 0 and fw.dropped == 1   # 401: reintentar no sirve
+    assert fw.send_one() and fw.pending() == 0 and fw.dropped == 1   # 422: reintentar no sirve
     fw.submit("ripley", [])
     assert fw.pending() == 0
 

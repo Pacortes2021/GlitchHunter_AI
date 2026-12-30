@@ -19,7 +19,7 @@ from __future__ import annotations
 
 import logging
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timezone
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 try:
@@ -39,7 +39,7 @@ _USUAL_ENDINGS = {0, 90, 50, 95, 99}   # últimas dos cifras de precios fijados 
 # En marketplaces cada vendedor fija precios arbitrarios ($104.982), y algunas tiendas calculan sus
 # precios en vez de fijarlos (Winpy: $367.840; HP: $825.220): ahí la terminación no indica nada
 MARKETPLACE_STORES = {"mercadolibre"}
-COMPUTED_PRICE_STORES = {"winpy", "hp"}
+COMPUTED_PRICE_STORES = {"winpy", "hp", "wei"}
 
 
 def risk_tier(discount_pct: Optional[float]) -> Optional[str]:
@@ -73,6 +73,12 @@ BULK_MIN_DISTINCT_NORMALS = 3
 BULK_EXTREME_DISCOUNT = 80.0
 
 
+# Una tienda en liquidación tiene muchos productos rebajados a varios precios de campaña ($7.990, $9.990,
+# $14.990…); un error de carga deja casi todas las rebajas extremas en UN solo precio. Con un precio de
+# campaña, el grupo solo cuenta como error si concentra esta parte de los productos con 60%+ de la lectura.
+BULK_CAMPAIGN_MIN_SHARE = 0.6
+
+
 def _is_retail_price_point(price: int) -> bool:
     return price % 1000 in (990, 900, 500, 0) or price % 100 == 90
 
@@ -90,6 +96,7 @@ def detect_bulk_prices(
     """
     skip_stores = {str(s).strip().lower() for s in (excluded_stores or ()) if s}
     groups: Dict[Tuple[str, int], Dict[str, Any]] = {}
+    deep_by_store: Dict[str, set] = {}
     for p in products:
         try:
             store_key = str(p.store_id).lower()
@@ -101,14 +108,17 @@ def detect_bulk_prices(
             continue
         if best <= 0 or normal <= 0 or float(p.discount_percentage) < BULK_MIN_DISCOUNT:
             continue
+        deep_by_store.setdefault(store_key, set()).add(str(p.id))
         key = (store_key, int(round(best)))
         groups.setdefault(key, {})[str(p.id)] = int(round(normal))
     result: Dict[str, int] = {}
-    for (_, price), members in groups.items():
+    for (store_key, price), members in groups.items():
         if len(members) < BULK_MIN_PRODUCTS or len(set(members.values())) < BULK_MIN_DISTINCT_NORMALS:
             continue
         max_discount = 100.0 * (1.0 - price / max(members.values()))
-        if max_discount >= BULK_EXTREME_DISCOUNT or not _is_retail_price_point(price):
+        share = len(members) / len(deep_by_store[store_key])
+        campaign_error = max_discount >= BULK_EXTREME_DISCOUNT and share >= BULK_CAMPAIGN_MIN_SHARE
+        if campaign_error or not _is_retail_price_point(price):
             for pid in members:
                 result[pid] = len(members)
     return result
@@ -155,6 +165,49 @@ def chile_now() -> datetime:
         except Exception:
             pass
     return datetime.now()
+
+
+AGGREGATOR_SOURCES = {"solotodo", "knasta"}   # sus precios se vieron en la tienda antes de llegar aquí
+PRICE_LAG_NOTICE_MINUTES = 30
+
+
+def _as_utc(value: Any) -> Optional[datetime]:
+    if not isinstance(value, datetime):
+        try:
+            value = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return value.astimezone(timezone.utc) if value.tzinfo else value.replace(tzinfo=timezone.utc)
+
+
+def price_lag_label(seen_at: Any, notified_at: Any = None, source: Optional[str] = None) -> Optional[str]:
+    """
+    "Precio visto a las 14:05 (3 h antes de este aviso), según SoloTodo", en hora de Chile.
+    None si la hora no se conoce o el precio es de los últimos PRICE_LAG_NOTICE_MINUTES minutos.
+    """
+    seen = _as_utc(seen_at) if seen_at else None
+    notified = _as_utc(notified_at) if notified_at else datetime.now(timezone.utc)
+    if seen is None or notified is None:
+        return None
+    minutes = int((notified - seen).total_seconds() // 60)
+    if minutes < PRICE_LAG_NOTICE_MINUTES:
+        return None
+    if minutes < 60:
+        lag = f"{minutes} min"
+    elif minutes < 48 * 60:
+        lag = f"{round(minutes / 60)} h"
+    else:
+        lag = f"{round(minutes / 1440)} días"
+    local, local_now = seen, notified
+    if ZoneInfo is not None:
+        try:
+            tz = ZoneInfo("America/Santiago")
+            local, local_now = seen.astimezone(tz), notified.astimezone(tz)
+        except Exception:
+            pass
+    when = f"a las {local:%H:%M}" if local.date() == local_now.date() else f"el {local:%d-%m} a las {local:%H:%M}"
+    origin = ", según SoloTodo" if source == "solotodo" else ""
+    return f"Precio visto {when} ({lag} antes de este aviso){origin}"
 
 
 def active_event(windows: List[EventWindow], mode: str = "auto", now: Optional[datetime] = None) -> Optional[str]:

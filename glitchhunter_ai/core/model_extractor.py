@@ -95,7 +95,7 @@ def extract_model_code(title: str) -> Optional[str]:
     is_host = _is_host_device(clean_title)
     for pattern in MODEL_PATTERNS:
         for match in pattern.finditer(clean_title):
-            code = match.group(1).strip()
+            code = match.group(1).strip().strip("-")
             if match.lastindex and match.lastindex >= 2:
                 # Patrones con capacidad (iPhone): "iPhone 15 Pro" + "256GB"
                 capacity = re.sub(r"\s+", "", match.group(2)).upper()

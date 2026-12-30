@@ -41,6 +41,17 @@ _SHOPIFY_STORES = {"columbia", "caterpillar", "patagonia", "underarmour", "crocs
                    "delonghi", "santarita", "petplanet", "toyng", "juanvaldez", "promusic", "stevemadden", "tiendacopec", "raindoor", "ansaldo", "adagio", "a3d", "zola", "hushpuppieskids", "portomenaje", "hollyconcept", "melissa", "bamers", "doce34", "vantek", "yeppo", "mashini", "zooyork", "blikstore", "fashionspark"}
 _HP_RE = re.compile(r"/shop/[a-z0-9-]+-([a-z0-9]{5,10})\.html$")   # el SKU va al final del slug
 _WINPY_RE = re.compile(r"^/venta/([a-z0-9-]+)$")
+# Tiendas de html_stores.py: el número o slug que identifica al producto en su dirección
+_HTML_STORE_RES = {
+    "hites": re.compile(r"-(\d{6,})\.html$"),
+    "easy": re.compile(r"^/([a-z0-9_-]+)/p$"),
+    "tecnomas": re.compile(r"^/producto/([a-z0-9_.-]+)$"),
+    "sandos": re.compile(r"^/p/.*-p(\d+)$"),
+    "pcexpress": re.compile(r"^/(\d+)-"),
+    "wei": re.compile(r"^/producto/([a-z0-9_.-]+)$"),
+    "ascparts": re.compile(r"^/([a-z0-9_.-]+)$"),
+    "myshop": re.compile(r"^/producto/.*-p(\d+)$"),
+}
 _SPDIGITAL_RE = re.compile(r"^/([a-z0-9-]+)$")   # fichas de SP Digital: /{slug}/
 # Paris: /{slug}-{CLAVE}.html (clave commercetools, ej: MKDFYM0YKP; en URLs antiguas, numérica)
 _PARIS_RE = re.compile(r"-([A-Za-z0-9]+)\.html$")
@@ -65,6 +76,10 @@ def canonical_product_id(store_id: str, url: Optional[str]) -> Optional[str]:
         return None
     store = (store_id or "").lower()
     path = urllib.parse.urlparse(str(url)).path.rstrip("/")
+
+    if store in _HTML_STORE_RES:
+        m = _HTML_STORE_RES[store].search(path.lower())
+        return f"{store}-{m.group(1)}" if m else None
 
     if store == "abc":
         m = _ABC_RE.search(path)

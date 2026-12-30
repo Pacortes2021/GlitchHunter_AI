@@ -13,6 +13,7 @@ from typing import Any, Dict, Optional
 import requests
 
 from glitchhunter_ai.core.models import GlitchAlert, GlitchSeverity
+from glitchhunter_ai.core.price_signals import price_lag_label
 
 logger = logging.getLogger("GlitchHunter.DiscordWebhook")
 
@@ -73,9 +74,11 @@ class DiscordAlertDispatcher:
             card_fmt = f"${int(p.card_price):,}".replace(",", ".")
             fields.append({"name": "💳 Exclusivo Tarjeta", "value": card_fmt, "inline": True})
 
+        lag = price_lag_label(p.timestamp, source=p.source)
         description_lines = [
             f"**Severidad:** `{v.severity.value if hasattr(v.severity, 'value') else str(v.severity)}`",
             f"**Análisis:** {v.reason}",
+            *([f"🕒 {lag}"] if lag else []),
             "",
             f"🔗 [Ver Publicación Oficial]({alert.alert_url or p.url})",
         ]

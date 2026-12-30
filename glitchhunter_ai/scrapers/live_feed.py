@@ -201,6 +201,13 @@ KNASTA_DEAL_STATES = {"OPPORTUNITY", "OPPORTUNITY_BEST", "BELOW_HABITUAL"}
 KNASTA_UNSUPPORTED_STORES = {"ripley"}
 KNASTA_PAGES_PER_STORE = 4
 
+# Tiendas que no permiten la lectura directa: su catálogo se recorre completo por SoloTodo, unas páginas por
+# ciclo. Así se junta historial de todos sus productos y se detectan sus bajas (con el retraso de SoloTodo).
+SOLOTODO_FULL_CATALOG_STORES = {"ripley"}
+SOLOTODO_CATALOG_PAGE_SIZE = 200
+SOLOTODO_CATALOG_PAGES_PER_CYCLE = 2
+_solotodo_catalog_page: Dict[str, int] = {}
+
 
 def _extract_knasta_products(html: str) -> List[Dict[str, Any]]:
     """Productos del __NEXT_DATA__ de una página https://knasta.cl/results."""
@@ -228,6 +235,16 @@ def infer_category(title: str) -> str:
 def clean_title(title: Any) -> str:
     """Normaliza títulos de agregadores (Líder llega con comillas dobladas: '11"" 128GB')."""
     return re.sub(r'"{2,}', '"', str(title or "")).strip()
+
+
+def _registry_time(registry: Dict[str, Any]) -> datetime:
+    """Hora en que SoloTodo vio el precio en la tienda (suele ser de horas atrás), no la de esta consulta."""
+    now = datetime.now(timezone.utc)
+    try:
+        seen = datetime.fromisoformat(re.sub(r"\.\d+", "", str(registry["timestamp"])).replace("Z", "+00:00"))
+    except (KeyError, ValueError):
+        return now
+    return min(seen if seen.tzinfo else seen.replace(tzinfo=timezone.utc), now)
 
 
 class LiveRetailFeed:
@@ -273,8 +290,10 @@ class LiveRetailFeed:
                 f"&ordering=-id{cat_param}&page_size={limit}"
             )
             resp = self.session.get(url, timeout=self.timeout)
-            if resp.status_code == 200:
-                results = resp.json().get("results", [])
+            results = resp.json().get("results", []) if resp.status_code == 200 else []
+            if store_id.lower() in SOLOTODO_FULL_CATALOG_STORES:
+                results = results + self._solotodo_catalog_slice(store_id.lower(), solotodo_id)
+            if results:
                 for e in results:
                     reg = e.get("active_registry")
                     if not reg or not reg.get("is_available"):
@@ -314,7 +333,7 @@ class LiveRetailFeed:
                             url=ext_url,
                             image_url=img_url,
                             in_stock=True,
-                            timestamp=datetime.now(timezone.utc),
+                            timestamp=_registry_time(reg),
                             source="solotodo",
                         )
                     )
@@ -342,6 +361,32 @@ class LiveRetailFeed:
                     logger.debug(f"Error consultando Knasta página {page_num} para {store_id}: {exc}")
 
         return products
+
+    def _solotodo_catalog_slice(self, store_id: str, solotodo_id: Any) -> List[Dict[str, Any]]:
+        """Siguientes páginas del catálogo disponible de la tienda en SoloTodo (al llegar al final, vuelve a empezar)."""
+        rows: List[Dict[str, Any]] = []
+        page = _solotodo_catalog_page.get(store_id, 1)
+        for _ in range(SOLOTODO_CATALOG_PAGES_PER_CYCLE):
+            url = (
+                f"https://api.solotodo.com/entities/?is_available=1&stores={solotodo_id}"
+                f"&ordering=-id&page_size={SOLOTODO_CATALOG_PAGE_SIZE}&page={page}"
+            )
+            try:
+                resp = self.session.get(url, timeout=max(self.timeout, 20.0))
+                data = resp.json() if resp.status_code == 200 else None
+            except Exception as exc:
+                logger.debug("Error recorriendo %s en SoloTodo (página %s): %s", store_id, page, exc)
+                break
+            if not isinstance(data, dict):
+                if resp.status_code == 404:
+                    page = 1   # el catálogo se achicó y esa página ya no existe
+                break
+            rows.extend(data.get("results") or [])
+            page = page + 1 if data.get("next") else 1
+            if page == 1:
+                break
+        _solotodo_catalog_page[store_id] = page
+        return rows
 
     def _knasta_page(self, url: str) -> List[Dict[str, Any]]:
         """Productos de una página de Knasta /results, con caché y enfriamiento ante HTTP 403/429."""
@@ -502,7 +547,6 @@ class LiveRetailFeed:
         results = (resp.json() or {}).get("results") or []
         allowed_stores = {s.lower() for s in store_ids} if store_ids else None
         q_tokens = [t for t in re.split(r"\s+", query.lower()) if len(t) >= 2]
-        now = datetime.now(timezone.utc)
         found: List[ProductItem] = []
 
         for entry in results[:3]:
@@ -563,7 +607,7 @@ class LiveRetailFeed:
                         url=ext_url,
                         image_url=img_url,
                         in_stock=True,
-                        timestamp=now,
+                        timestamp=_registry_time(reg),
                         source="solotodo",
                     )
                 )
