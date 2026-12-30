@@ -334,10 +334,10 @@ BIG_STORE_HOT_SECTIONS: Dict[str, tuple] = {
         ("hogar", "/muebles/outlet-muebles/?sortby=best-discount+desc"),
     ),
     "sodimac": (
-        ("televisores", "/sodimac-cl/lista/cat7190148/Smart-TV?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("audio", "/sodimac-cl/lista/cat2005/Audio?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat01/Cocina-y-Bano?f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
-        ("hogar", "/sodimac-cl/lista/cat2079/Parrillas-y-accesorios?f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
+        ("televisores", "/sodimac-cl/lista/cat7190148/Smart-TV?f.derived.variant.sellerId=SODIMAC&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
+        ("audio", "/sodimac-cl/lista/cat2005/Audio?f.derived.variant.sellerId=SODIMAC&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
+        ("hogar", "/sodimac-cl/lista/cat01/Cocina-y-Bano?f.derived.variant.sellerId=SODIMAC&f.range.derived.variant.discount=40%25+dcto+y+m%C3%A1s"),
+        ("hogar", "/sodimac-cl/lista/cat2079/Parrillas-y-accesorios?f.derived.variant.sellerId=SODIMAC&f.range.derived.variant.discount=30%25+dcto+y+m%C3%A1s"),
     ),
     "abc": (
         # Sin srule (orden): su robots.txt lo excluye
@@ -534,17 +534,18 @@ CATEGORY_PATHS: Dict[str, Dict[str, str]] = {
         "vestuario": "/falabella-cl/category/cat2083/Zapatillas",
     },
     # Sodimac: las rutas /lista/cat... soportan paginación y filtros de Falabella (su robots.txt excluye el buscador).
+    # Solo lo que vende Sodimac: lo de terceros es el mismo catálogo de Falabella y saldría repetido.
     "sodimac": {
-        "televisores": "/sodimac-cl/lista/cat7190148/Smart-TV",
-        "linea_blanca": "/sodimac-cl/lista/cat3205/Refrigeradores",
-        "lavadoras": "/sodimac-cl/lista/cat4060/Lavadoras",
-        "herramientas": "/sodimac-cl/lista/cat18320014/Herramientas-electricas-e-inalambricas",
-        "consolas": "/sodimac-cl/lista/cat2023/Videojuegos",
-        "audio": "/sodimac-cl/lista/cat2005/Audio",
-        "electrodomesticos": "/sodimac-cl/lista/cat2034/Electrodomesticos-Cocina",
-        "monitores": "/sodimac-cl/lista/cat2062/Monitores",
-        "hogar": "/sodimac-cl/lista/cat1008/Muebles",
-        "deportes": "/sodimac-cl/lista/cat2036/Fitness",
+        "televisores": "/sodimac-cl/lista/cat7190148/Smart-TV?f.derived.variant.sellerId=SODIMAC",
+        "linea_blanca": "/sodimac-cl/lista/cat3205/Refrigeradores?f.derived.variant.sellerId=SODIMAC",
+        "lavadoras": "/sodimac-cl/lista/cat4060/Lavadoras?f.derived.variant.sellerId=SODIMAC",
+        "herramientas": "/sodimac-cl/lista/cat18320014/Herramientas-electricas-e-inalambricas?f.derived.variant.sellerId=SODIMAC",
+        "consolas": "/sodimac-cl/lista/cat2023/Videojuegos?f.derived.variant.sellerId=SODIMAC",
+        "audio": "/sodimac-cl/lista/cat2005/Audio?f.derived.variant.sellerId=SODIMAC",
+        "electrodomesticos": "/sodimac-cl/lista/cat2034/Electrodomesticos-Cocina?f.derived.variant.sellerId=SODIMAC",
+        "monitores": "/sodimac-cl/lista/cat2062/Monitores?f.derived.variant.sellerId=SODIMAC",
+        "hogar": "/sodimac-cl/lista/cat1008/Muebles?f.derived.variant.sellerId=SODIMAC",
+        "deportes": "/sodimac-cl/lista/cat2036/Fitness?f.derived.variant.sellerId=SODIMAC",
     },
     # Paris: Next.js App Router; cada página trae ~30 productos. En recorrido alterna orden por defecto y mejor descuento.
     "paris": {

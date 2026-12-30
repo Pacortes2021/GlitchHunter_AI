@@ -24,6 +24,9 @@ import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from glitchhunter_ai.core.market_reference import reference_cache_key
+from glitchhunter_ai.core.model_extractor import extract_model_code
+
 try:
     from zoneinfo import ZoneInfo
     LOCAL_TZ = ZoneInfo("America/Santiago")   # el "día" del top es el día en Chile
@@ -36,6 +39,7 @@ MIN_SAVINGS_CLP = 10000.0
 MIN_BEST_PRICE_CLP = 3000.0
 PER_STORE_DEFAULT = 3
 SNAPSHOT_SIZE = 20
+LIST_ONLY_MAX_DISCOUNT = 60.0   # tope del descuento que solo respalda el precio tachado de la tienda
 
 
 def _now() -> datetime:
@@ -52,8 +56,11 @@ def _title_family(title: str) -> str:
 
 
 def score_post(post: Dict[str, Any], hist: Optional[Dict[str, float]] = None,
-               votes: Optional[Dict[str, int]] = None) -> Tuple[float, List[str]]:
-    """Puntaje de una publicación del canal y los motivos legibles que lo explican."""
+               votes: Optional[Dict[str, int]] = None, market: Optional[float] = None) -> Tuple[float, List[str]]:
+    """
+    Puntaje de una publicación del canal y los motivos legibles que lo explican.
+    `market` es el precio de referencia del mismo producto en otras tiendas, si se conoce.
+    """
     from glitchhunter_ai.core.price_signals import _is_retail_price_point
 
     payload = post.get("payload") or {}
@@ -68,10 +75,18 @@ def score_post(post: Dict[str, Any], hist: Optional[Dict[str, float]] = None,
     ev_source = str(verdict.get("evidence_source") or payload.get("evidence_source") or "")
     reasons: List[str] = []
 
+    # Sin historial ni otras tiendas que lo respalden, un "antes" enorme no suma más que uno de 60%:
+    # una pasta térmica de $13.900 "antes $443.100" es un dato mal cargado, no la mejor oferta del día
+    backed = bool(market) or b30 > best * 1.1 or (post.get("kind") == "glitch" and verdict.get("verified_drop") is not False)
+    store_discount = discount
+    capped = not backed and discount > LIST_ONLY_MAX_DISCOUNT and best > 0
+    if capped:
+        discount = LIST_ONLY_MAX_DISCOUNT
+        savings = min(savings, best * LIST_ONLY_MAX_DISCOUNT / (100.0 - LIST_ONLY_MAX_DISCOUNT))
     score = discount * 0.8
     if savings > 5000:
         score += min(25.0, 10.0 * math.log10(savings / 5000.0))
-    if savings >= 100_000:
+    if savings >= 100_000 and not capped:   # recortado, el ahorro ya no es la cifra de la tienda: no se muestra
         reasons.append(f"Ahorras ${savings:,.0f}".replace(",", "."))
 
     # Contradicción histórica: historial 30d/90d igual o menor que el precio actual desmiente el MSRP tachado
@@ -124,13 +139,21 @@ def score_post(post: Dict[str, Any], hist: Optional[Dict[str, float]] = None,
                 score += 8.0 * min(1.0, drop / 0.5)
                 reasons.append(f"{drop * 100:.0f}% bajo su precio habitual")
 
+    if market and best > 0:
+        under = (market - best) / market
+        if under >= 0.1:
+            score += min(40.0, under * 120.0)
+            reasons.insert(0, f"{under * 100:.0f}% bajo el precio de referencia de otras tiendas")
+        elif under <= 0.02:
+            score -= 20.0   # otras tiendas lo tienen a ese precio o a menos
+
     if votes:
         up, down = int(votes.get("up", 0)), int(votes.get("down", 0))
         score += 5.0 * min(up, 4) - 8.0 * min(down, 4)
         if up >= 2:
             reasons.append(f"{up} votos 👍")
     if not reasons:
-        reasons.append(f"-{discount:.0f}% en la tienda")
+        reasons.append(f"-{store_discount:.0f}% según la tienda")
     return round(score, 1), reasons
 
 
@@ -207,6 +230,26 @@ class BestDealsCurator:
         except Exception:
             return {}
 
+    def _market_references(self) -> Dict[str, float]:
+        """Referencias vigentes de otras tiendas que el radar ya calculó (sin consultar a nadie)."""
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        try:
+            with self.db.get_connection() as conn:
+                rows = conn.execute(
+                    "SELECT cache_key, median_price FROM market_reference_cache WHERE expires_at > ? AND stores_count >= 2;",
+                    (now,),
+                ).fetchall()
+            return {r[0]: float(r[1]) for r in rows if r[1]}
+        except Exception:
+            return {}
+
+    def _market_price(self, post: Dict[str, Any], references: Dict[str, float]) -> Optional[float]:
+        if not references:
+            return None
+        title = self._title(post)
+        code = extract_model_code(title)
+        return references.get(reference_cache_key(title, code, str(post["store_id"]))) if code else None
+
     # --- ranking -------------------------------------------------------------------
     def rank(self, days: float = 7.0, limit: int = 20, per_store: int = PER_STORE_DEFAULT,
              only_active: bool = False, until: Optional[datetime] = None) -> List[Dict[str, Any]]:
@@ -228,11 +271,12 @@ class BestDealsCurator:
         ]
         hist = self._history([p["product_id"] for p in posts])
         votes = self._votes(posts)
+        market = self._market_references()
         scored = []
         for p in posts:
             alert_id = (p.get("payload") or {}).get("alert_id")
             v = votes.get(alert_id) or votes.get(p["product_id"])
-            s, reasons = score_post(p, hist.get(p["product_id"]), v)
+            s, reasons = score_post(p, hist.get(p["product_id"]), v, self._market_price(p, market))
             p["best_score"], p["best_reasons"] = s, reasons
             scored.append(p)
         scored.sort(key=lambda p: (-p["best_score"], -float(p.get("discount_pct") or 0)))

@@ -8,7 +8,7 @@ comparaciones erróneas entre variantes de hardware o capacidades distintas.
 from __future__ import annotations
 
 import re
-from typing import Optional
+from typing import Any, Dict, Optional
 
 # Patrones regex de alta especificidad para hardware tecnológico
 MODEL_PATTERNS = [
@@ -72,9 +72,74 @@ HOST_DEVICE_KEYWORDS = (
 )
 
 
+CHIPSET_CODE_RE = re.compile(r"^(?:[ABHQWXZ]\d{3}[A-Z]?|TRX\d{2})(?:-[A-Z0-9]{1,2})?$", re.IGNORECASE)
+# Velocidades WiFi (AX3000, AC1900, BE6500): son un estándar, no un modelo
+WIFI_CLASS_RE = re.compile(r"^(?:AX|AC|BE|AXE)\d{3,5}$", re.IGNORECASE)
+_FOOTWEAR_RE = re.compile(r"\b(?:zapatillas?|zapatos?|botas?|botines?|sandalias?|poleras?|pantal[oó]n(?:es)?)\b", re.IGNORECASE)
+MOTHERBOARD_RE = re.compile(r"\bplacas?\s+(?:madre|base)|\bmother\s*board|\bmainboard|\bAM[45]\b|\bLGA\s*\d{4}", re.IGNORECASE)
+
+
 def normalize_model_code(code: str) -> str:
     """Forma canónica para comparar códigos: minúsculas, sin espacios ni guiones."""
     return re.sub(r"[^a-z0-9]", "", (code or "").lower())
+
+
+# Un repuesto o un servicio lleva en su título el modelo del equipo al que sirve
+_PART_RE = re.compile(
+    r"\b(?:repuestos?|visita|conexi[oó]n\s+refrigerador|instalaci[oó]n|servicio|garant[ií]a\s+extendida|fusible|plato\s+giratorio|"
+    r"balc[oó]n|filtro|manilla|bisagra|burlete|goma|motor|bomba|tarjeta\s+electr[oó]nica|placa\s+electr[oó]nica|perilla|"
+    r"control\s+remoto|cargador|adaptador|soporte|funda|carcasa|l[aá]mina|mica|bater[ií]a|toner|t[oó]ner|cartucho|tinta|"
+    r"compatible|para\s+(?:notebook|refrigerador|lavadora|microondas|televisor|monitor))\b", re.IGNORECASE)
+_BUNDLE_RE = re.compile(r"\b(?:kit|pack|combo|set)\b|\s\+\s", re.IGNORECASE)
+_SCREEN_RE = re.compile(r"\b(\d{2}(?:[.,]\d)?)\s*(?:\"|”|“|″|''|’’|´´|pulgadas?\b|pulg\b|inch\b)", re.IGNORECASE)
+_LEADING_SIZE_RE = re.compile(r"^\s*(?:(?:smart|tv|led|qled|oled|monitor|televisor|gamer|uhd|4k)\s+)*(\d{2})\s", re.IGNORECASE)
+_SCREEN_PRODUCT_RE = re.compile(r"\b(?:tv|televisor|smart\s*tv|monitor|qled|oled|uhd)\b", re.IGNORECASE)
+_CAPACITY_RE = re.compile(r"\b(\d{1,4}(?:[.,]\d)?)\s*(GB|TB)\b", re.IGNORECASE)
+_LITERS_RE = re.compile(r"\b(\d{2,3})\s*(?:L|lts?|litros)\b", re.IGNORECASE)
+
+
+def product_specs(title: str) -> Dict[str, Any]:
+    """Lo que distingue a dos productos con el mismo código de serie: tamaño, capacidad y qué clase de artículo es."""
+    t = title or ""
+    screen = None
+    if _SCREEN_PRODUCT_RE.search(t):
+        m = _SCREEN_RE.search(t) or _LEADING_SIZE_RE.search(t)
+        screen = round(float(m.group(1).replace(",", "."))) if m else None
+    sizes = [float(n.replace(",", ".")) * (1000 if u.upper() == "TB" else 1) for n, u in _CAPACITY_RE.findall(t)]
+    liters = _LITERS_RE.search(t)
+    return {
+        "screen": screen,
+        "capacity": int(max(sizes)) if sizes else None,
+        "liters": int(liters.group(1)) if liters else None,
+        "part": bool(_PART_RE.search(t)),
+        "host": _is_host_device(t),
+        "bundle": bool(_BUNDLE_RE.search(t)),
+    }
+
+
+def specs_key(title: str) -> str:
+    """Firma corta de las características, para no compartir una referencia guardada entre variantes."""
+    s = product_specs(title)
+    return "-".join(str(s[k] or "") for k in ("screen", "capacity", "liters")) + "-" + "".join(
+        k[0] for k in ("part", "host", "bundle") if s[k])
+
+
+def comparable_products(title: str, other: str) -> bool:
+    """
+    True si dos títulos con el mismo código pueden ser el mismo producto. "U8000H" es una serie de televisores
+    (43" a 85"), y el servicio de instalación o un fusible llevan el código del refrigerador o microondas.
+    """
+    a, b = product_specs(title), product_specs(other)
+    if a["part"] != b["part"] or a["host"] != b["host"]:
+        return False
+    if a["bundle"] and not b["bundle"]:
+        return False   # un pack vale más que el producto suelto, y al revés no hay riesgo de falsa oferta
+    for key in ("screen", "capacity"):
+        if a[key] and b[key]:
+            # 1000 GB y 1024 GB, o 15.6" y 16", son lo mismo dicho de dos maneras
+            if abs(a[key] - b[key]) > max(1, a[key] * 0.03):
+                return False
+    return not (a["liters"] and b["liters"] and abs(a["liters"] - b["liters"]) > max(5, a["liters"] * 0.1))
 
 
 def _is_host_device(title: str) -> bool:
@@ -108,6 +173,11 @@ def extract_model_code(title: str) -> Optional[str]:
                 continue
             # Un chip dentro de un equipo (notebook, PC, consola) no identifica el equipo
             if is_host and COMPONENT_CODE_RE.match(normalize_model_code(code)):
+                continue
+            # "X870E" o "B650M" es el chipset: lo comparten decenas de placas madre de precios muy distintos
+            if WIFI_CLASS_RE.match(code) or _FOOTWEAR_RE.search(clean_title):
+                continue
+            if CHIPSET_CODE_RE.match(code) and MOTHERBOARD_RE.search(clean_title):
                 continue
             # Para códigos entre corchetes, exigir que tengan tanto letras como números
             # (evita falsos positivos como [REACONDICIONADO] o [OFERTA])

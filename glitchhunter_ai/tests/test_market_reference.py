@@ -14,7 +14,7 @@ import pytest
 
 from glitchhunter_ai.core.database import PriceDatabase
 from glitchhunter_ai.core.model_extractor import extract_model_code
-from glitchhunter_ai.core.market_reference import MarketReferenceService, MarketReferenceResult
+from glitchhunter_ai.core.market_reference import MarketReferenceService, MarketReferenceResult, reference_cache_key
 from glitchhunter_ai.core.models import ProductItem, GlitchSeverity, VerificationLevel
 from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline
 
@@ -159,7 +159,7 @@ def test_market_reference_sqlite_cache_ttl(tmp_path):
 
     # 1. Guardar en caché previamente
     db.save_cached_market_reference(
-        cache_key="mkt_ref:rtx4070super:pcfactory",
+        cache_key=reference_cache_key(item.title, "RTX 4070 Super", "pcfactory"),
         median_price=689990.0,
         median_normal_price=749990.0,
         stores_count=4,

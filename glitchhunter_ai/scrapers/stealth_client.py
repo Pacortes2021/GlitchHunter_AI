@@ -4,6 +4,7 @@ utilizando curl_cffi para suplantación de huella TLS (JA3/JA4) y HTTP/2 de Chro
 """
 import logging
 import threading
+import urllib.parse
 from typing import Optional, Dict, Any
 
 logger = logging.getLogger("GlitchHunter.StealthClient")
@@ -45,6 +46,11 @@ def _is_timeout(exc: Exception) -> bool:
     return "timed out" in text or "curl: (28)" in text or "timeout" in type(exc).__name__.lower()
 
 
+def _is_bad_encoding(exc: Exception) -> bool:
+    """El servidor declara una compresión que no existe (Wei envía "content-encoding: utf-8")."""
+    return "curl: (61)" in str(exc)
+
+
 class StealthHTTPClient:
     """Cliente HTTP sigiloso para scraping en retail con bypass TLS."""
 
@@ -55,6 +61,7 @@ class StealthHTTPClient:
         # Una sesión por hilo: las sesiones de curl_cffi/requests no son seguras entre hilos,
         # y el escaneo directo consulta varias tiendas en paralelo.
         self._local = threading.local()
+        self._bad_encoding_hosts: set = set()   # curl no puede leerlos: van directo a requests
         self._init_session()
 
     @property
@@ -88,6 +95,10 @@ class StealthHTTPClient:
         
         req_timeout = timeout or self.timeout
 
+        host = (urllib.parse.urlparse(url).hostname or "").lower()
+        if host in self._bad_encoding_hosts and std_requests is not None:
+            return std_requests.get(url, headers=merged_headers, timeout=req_timeout, **kwargs)
+
         if self.use_curl_cffi and curl_requests is not None:
             try:
                 return self._session.get(url, headers=merged_headers, timeout=req_timeout, impersonate=self.impersonate, **kwargs)
@@ -99,6 +110,10 @@ class StealthHTTPClient:
                 if _is_timeout(e):
                     logger.debug("Tiempo agotado en get(%s): %s", url, e)
                     raise
+                if _is_bad_encoding(e) and std_requests is not None:
+                    self._bad_encoding_hosts.add(host)
+                    logger.info("%s declara una compresión inválida: se lee con requests estándar.", host)
+                    return std_requests.get(url, headers=merged_headers, timeout=req_timeout, **kwargs)
                 logger.warning("Fallo en sesión curl_cffi; reintentando petición directa get(%s): %s", url, e)
                 try:
                     return curl_requests.get(url, headers=merged_headers, timeout=req_timeout, impersonate=self.impersonate, **kwargs)
