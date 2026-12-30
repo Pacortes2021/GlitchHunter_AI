@@ -16,6 +16,8 @@ import sqlite3
 import re
 import statistics
 import sys
+import threading
+import time
 import unicodedata
 from typing import Any, Dict, List, Optional, Sequence, Union
 import uuid
@@ -90,6 +92,10 @@ def _best_price(data: Dict[str, Any]) -> float:
     return float(card) if card is not None and 0 < float(card) < current else current
 
 
+MODEL_INDEX_SECONDS = 900.0        # cada cuánto se rehace el índice de modelos
+MODEL_INDEX_MIN_PRODUCTS = 20000   # con menos productos basta la búsqueda directa
+
+
 class PriceDatabase:
     """
     Gestor de base de datos SQLite persistente para catálogo, historial de precios
@@ -107,6 +113,12 @@ class PriceDatabase:
             self.db_path = Path(config.DB_PATH)
         else:
             self.db_path = _PROJECT_DIR / "data" / "glitchhunter.db"
+
+        # Índice código de modelo -> productos, para comparar entre tiendas sin recorrer la tabla (_model_candidates)
+        self._model_index: Optional[Dict[str, List[str]]] = None
+        self._model_index_at = 0.0
+        self._model_codes: Dict[str, str] = {}
+        self._model_index_lock = threading.Lock()
 
         # Soporte para base de datos en memoria (ideal para tests unitarios)
         if str(self.db_path) == ":memory:":
@@ -2063,6 +2075,47 @@ class PriceDatabase:
                 match_method, matched_model, now_str, exp_str
             ))
 
+    def _model_candidates(self, target: str) -> Optional[List[str]]:
+        """
+        IDs de productos recientes con ese código de modelo, desde un índice en memoria. Buscar el código en los
+        títulos recorre toda la tabla (0,2 s con 400.000 productos) y se hace para miles de productos.
+        Retorna None con catálogos chicos, donde basta la búsqueda directa.
+        """
+        from glitchhunter_ai.core.model_extractor import extract_model_code, normalize_model_code
+
+        index = self._model_index
+        if index is None or time.monotonic() - self._model_index_at > MODEL_INDEX_SECONDS:
+            with self.get_connection() as conn:
+                last_row = conn.execute("SELECT MAX(rowid) FROM products;").fetchone()[0] or 0
+            if last_row < MODEL_INDEX_MIN_PRODUCTS:
+                return None
+            # Un solo hilo lo rehace; los demás siguen con el anterior (o sin referencia si es el primero)
+            if self._model_index_lock.acquire(blocking=False):
+                try:
+                    cutoff = (datetime.now(timezone.utc) - timedelta(hours=48)).strftime("%Y-%m-%d %H:%M:%S")
+                    with self.get_connection() as conn:
+                        rows = conn.execute(
+                            "SELECT id, title FROM products WHERE store_id != 'solotodo' AND in_stock = 1 AND last_updated >= ?;",
+                            (cutoff,),
+                        ).fetchall()
+                    codes: Dict[str, str] = {}
+                    index = {}
+                    for r in rows:
+                        title = r["title"]
+                        code = codes.get(title)
+                        if code is None:
+                            code = self._model_codes.get(title)
+                            if code is None:
+                                code = normalize_model_code(extract_model_code(title) or "")
+                            codes[title] = code
+                        if code:
+                            index.setdefault(code, []).append(r["id"])
+                    self._model_codes, self._model_index = codes, index
+                    self._model_index_at = time.monotonic()
+                finally:
+                    self._model_index_lock.release()
+        return (index or {}).get(target, [])
+
     def find_local_cross_store_reference(
         self,
         model_code: str,
@@ -2082,16 +2135,25 @@ class PriceDatabase:
 
         target = normalize_model_code(model_code)
         cutoff = (datetime.now(timezone.utc) - timedelta(hours=max_age_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        ids = self._model_candidates(target)
+        if ids is None:
+            match_sql, match_params = "title LIKE ?", [f"%{model_code}%"]
+        elif len(ids) < 2:
+            return None
+        else:
+            ids = ids[:900]   # límite de variables de SQLite
+            # Los '+' de la consulta impiden que SQLite prefiera el índice de stock o fecha al de id
+            match_sql, match_params = f"id IN ({','.join('?' * len(ids))})", ids
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute("""
+            cursor.execute(f"""
                 SELECT store_id, title, current_price, card_price, normal_price
                 FROM products
-                WHERE store_id != ? AND store_id != 'solotodo'
-                  AND in_stock = 1 AND current_price > 0
-                  AND last_updated >= ?
-                  AND title LIKE ?;
-            """, (exclude_store_id, cutoff, f"%{model_code}%"))
+                WHERE +store_id != ? AND +store_id != 'solotodo'
+                  AND +in_stock = 1 AND current_price > 0
+                  AND +last_updated >= ?
+                  AND {match_sql};
+            """, (exclude_store_id, cutoff, *match_params))
             rows = cursor.fetchall()
 
             store_prices: Dict[str, Dict[str, float]] = {}
