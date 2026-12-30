@@ -30,7 +30,7 @@ from glitchhunter_ai.scrapers.stealth_client import default_stealth_client
 logger = logging.getLogger("glitchhunter.scrapers.social_radar")
 
 RATA_HOME_URL = "https://descuentosrata.com/"
-ODUM_POSTS_URL = "https://odum.cl/whats-new/posts/"
+ODUM_POSTS_URL = "https://odum.cl/comunidad/ofertas-bolsas-de-compras.243/"   # /whats-new/ está excluido en su robots.txt
 
 RATA_STORE_MAP: Dict[str, str] = {
     "paris": "paris",
@@ -155,6 +155,8 @@ _STATIC_EXT_RE = re.compile(r"\.(?:js|css|png|jpg|jpeg|webp|svg|gif|ico|woff2?)(
 _AGE_RE = re.compile(r"\b(\d+)\s*(min|m|h|hr|hrs|d|s)\b", re.IGNORECASE)
 _PRICE_CLP_RE = re.compile(r"\$\s*(\d+(?:\.\d{3})+|\d{4,})")
 _USD_RE = re.compile(r"(?:\bus\$|\busd\b)", re.IGNORECASE)
+# "$2.500 OFF", "$5.000 de descuento": es el monto del cupón, no un precio
+_COUPON_AMOUNT_RE = re.compile(r"\s*(?:off\b|dcto|(?:de\s+)?descuento|de\s+dcto)", re.IGNORECASE)
 _ODUM_DEAL_PREFIX_RE = re.compile(r"\b(?:ofertas?(?:\s+destacadas)?|mercado\s+libre)\b", re.IGNORECASE)
 
 
@@ -386,7 +388,7 @@ def parse_odum_html(html: str, now: Optional[datetime] = None) -> List[Dict[str,
         if not m_price:
             continue
         price = _parse_digits_price(m_price.group(1))
-        if price < 2000.0:
+        if price < 2000.0 or _COUPON_AMOUNT_RE.match(title[m_price.end():]):
             continue
 
         time_el = row.select_one("time[datetime]")

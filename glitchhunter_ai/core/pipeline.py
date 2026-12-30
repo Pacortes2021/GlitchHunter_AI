@@ -1499,6 +1499,8 @@ class GlitchHuntingPipeline:
             DEAL_MIN_SAVINGS_CLP,
             DEAL_PRIORITY_MIN_DISCOUNT,
             DEAL_PUBLISH_BATCH,
+            DEAL_REAL_PRICE_MIN_SAVINGS_CLP,
+            DEAL_REAL_PRICE_STORES,
             DEAL_TECH_MIN_DISCOUNT,
             DEAL_TECH_MIN_SAVINGS_CLP,
         )
@@ -1545,6 +1547,17 @@ class GlitchHuntingPipeline:
                     cat = classify_category(title_s)
                     if cat not in NON_TECH_CATEGORIES and cat != ACCESSORY_CATEGORY and cat != "otros":
                         tech_rows.append(r)
+                # Y cualquier categoría con ahorro grande donde se compara contra el precio internet
+                for real_store in DEAL_REAL_PRICE_STORES:
+                    tech_rows += self.db.get_commercial_deals(
+                        min_discount=DEAL_TECH_MIN_DISCOUNT,
+                        max_discount=min_discount,
+                        limit=1000,
+                        store_id=real_store,
+                        max_age_hours=DEAL_MAX_AGE_HOURS,
+                        min_savings=max(DEAL_MIN_SAVINGS_CLP, DEAL_REAL_PRICE_MIN_SAVINGS_CLP),
+                        unpublished_only=True,
+                    )
             # Primero prioridad (Apple/watchlist), luego >=40% intercalado por tienda, luego tech 25%–39% intercalado
             seen_pids: set = set()
             combined: List[Dict[str, Any]] = []
