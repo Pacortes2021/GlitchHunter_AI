@@ -30,6 +30,9 @@ MIN_DISCOUNT_PERCENTAGE = float(os.getenv("MIN_DISCOUNT_PERCENTAGE", "65.0"))   
 CRITICAL_DISCOUNT_PERCENTAGE = float(os.getenv("CRITICAL_DISCOUNT_PERCENTAGE", "85.0"))  # Umbral para alerta crítica (urgente)
 # Contra nuestro propio historial basta una caída menor: es una rebaja real, no un precio tachado por la tienda
 MIN_HISTORY_DISCOUNT_PERCENTAGE = float(os.getenv("MIN_HISTORY_DISCOUNT_PERCENTAGE", "50.0"))
+# "Error de precio" se reserva a las caídas excepcionales contra el precio real; las demás se publican como oferta
+ERROR_MIN_DISCOUNT = float(os.getenv("ERROR_MIN_DISCOUNT", "65.0"))
+ERROR_MIN_SAVINGS_CLP = float(os.getenv("ERROR_MIN_SAVINGS_CLP", "30000"))
 # Bajas reales (contra el historial o el mercado) que no son error de precio pero sí se publican en el canal
 REAL_DROP_MIN_DISCOUNT = float(os.getenv("REAL_DROP_MIN_DISCOUNT", "30.0"))
 REAL_DROP_MIN_SAVINGS_CLP = float(os.getenv("REAL_DROP_MIN_SAVINGS_CLP", "20000"))

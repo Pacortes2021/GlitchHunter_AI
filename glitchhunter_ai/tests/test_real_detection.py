@@ -56,10 +56,18 @@ def _days(price, normal=0, card=None):
 # --- Bajas reales contra el historial ----------------------------------------------
 
 @pytest.mark.parametrize("normal", [0, 1000000])   # sin tachado, y con tachado inflado
-def test_real_half_price_drop_notifies(pipe, normal):
-    alerts, pushes = _read(pipe, _p(219990, normal), _days(500000, normal))
+def test_exceptional_real_drop_notifies(pipe, normal):
+    alerts, pushes = _read(pipe, _p(149990, normal), _days(500000, normal))
     assert pushes == 1
-    assert alerts[0].verdict.discount_percentage == pytest.approx(56.0, abs=0.1)   # la rebaja real, no el 78% del tachado
+    assert alerts[0].verdict.discount_percentage == pytest.approx(70.0, abs=0.1)   # la rebaja real, no el 85% del tachado
+
+
+@pytest.mark.parametrize("normal", [0, 1000000])
+def test_real_half_price_drop_is_an_offer(pipe, normal):
+    alerts, pushes = _read(pipe, _p(219990, normal), _days(500000, normal))
+    post, = pipe.db.get_feed()
+    assert alerts == [] and pushes == 0
+    assert post["kind"] == "deal" and post["discount_pct"] == pytest.approx(56.0, abs=0.1)
 
 
 def test_drop_after_a_few_hours_is_detected(pipe):
@@ -80,7 +88,7 @@ def test_card_price_error_and_usual_card_discount(pipe):
 
 # --- Comparación con otras tiendas ---------------------------------------------------
 
-@pytest.mark.parametrize("price,expected", [(35999, 1), (169990, 1), (349990, 0)])
+@pytest.mark.parametrize("price,expected", [(35999, 1), (119990, 1), (169990, 0), (349990, 0)])
 def test_market_detects_errors_without_strikethrough(pipe, market, price, expected):
     market._query_solotodo.return_value = MARKET
     assert _read(pipe, _p(price))[1] == expected
@@ -89,7 +97,7 @@ def test_market_detects_errors_without_strikethrough(pipe, market, price, expect
 def test_market_uses_own_catalog(pipe, market):
     for store in ("paris", "abc", "sodimac"):
         pipe.db.upsert_product(_p(359990, store=store))
-    alerts, pushes = _read(pipe, _p(169990))
+    alerts, pushes = _read(pipe, _p(119990))
     assert pushes == 1 and alerts[0].verdict.evidence_source == "mercado"
 
 

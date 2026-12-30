@@ -1546,6 +1546,16 @@ class PriceDatabase:
                 posts.append(post)
             return posts
 
+    def demote_feed_glitches(self, rows: List[Dict[str, Any]]) -> int:
+        """Pasa a oferta publicaciones de error de precio: rows = [{id, discount_pct, payload (de oferta)}]."""
+        with self.get_connection() as conn:
+            conn.executemany(
+                "UPDATE offer_feed SET kind = 'deal', discount_pct = ?, payload = ? WHERE id = ? AND kind = 'glitch';",
+                [(r["discount_pct"], json.dumps(r["payload"], ensure_ascii=False, default=str), r["id"]) for r in rows],
+            )
+            conn.commit()
+        return len(rows)
+
     def withdraw_feed_offers(self, feed_ids: List[int]) -> int:
         """Retira publicaciones que nunca fueron una rebaja real: dejan de mostrarse y no se reactivan."""
         ids = sorted({int(i) for i in feed_ids})
@@ -1580,7 +1590,9 @@ class PriceDatabase:
             cursor = conn.cursor()
             cursor.execute("""
                 SELECT f.id, f.kind, f.best_price, f.status, f.expired_reason, f.price_now,
-                       p.current_price, p.card_price, p.normal_price, p.in_stock, p.last_updated
+                       p.current_price, p.card_price, p.normal_price, p.in_stock, p.last_updated,
+                       CASE WHEN f.kind = 'deal' AND p.current_price >= p.normal_price * 0.98
+                            THEN json_extract(f.payload, '$.evidence_source') END AS evidence
                 FROM offer_feed f
                 JOIN products p ON p.id = f.product_id
                 WHERE COALESCE(f.expired_reason, '') != 'withdrawn';
@@ -1596,7 +1608,12 @@ class PriceDatabase:
                     status, reason = "expired", "out_of_stock"
                 elif best_now > posted * 1.02 and best_now - posted >= 1000:
                     status, reason = "expired", "price_up"
-                elif r["kind"] == "deal" and float(r["normal_price"] or 0) > 0 and best_now >= float(r["normal_price"]) * 0.98:
+                elif (
+                    r["kind"] == "deal" and float(r["normal_price"] or 0) > 0
+                    and best_now >= float(r["normal_price"]) * 0.98
+                    # Medida contra el historial o el mercado, la baja vale aunque la tienda no la anuncie
+                    and r["evidence"] not in ("historial_30d", "mercado")
+                ):
                     status, reason = "expired", "no_discount"
                 elif str(r["last_updated"] or "") < stale_cutoff:
                     status, reason = "expired", "not_seen"
