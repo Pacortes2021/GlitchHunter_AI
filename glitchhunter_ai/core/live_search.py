@@ -10,11 +10,11 @@ y pasa por el mismo análisis del radar, así que una oferta descubierta buscand
 import logging
 import threading
 import time
-import unicodedata
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 
+from glitchhunter_ai.core.search import ACCESSORY, loosely_matches, parse_query, relevance, tokens
 from glitchhunter_ai.scrapers.direct_reader import DIRECT_STORES, STORE_NAMES, supports_live_search
 
 logger = logging.getLogger("GlitchHunter.Search")
@@ -24,23 +24,18 @@ MAX_ACTIVE_JOBS = 2          # búsquedas en vivo simultáneas
 MAX_QUERY_LEN = 60
 
 
-def _norm(text: str) -> str:
-    decomposed = unicodedata.normalize("NFKD", (text or "").lower())
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-
-
 def matches_query(title: str, words: List[str]) -> bool:
-    """Al menos la mitad de las palabras buscadas (redondeado hacia arriba) aparecen en el título."""
-    t = _norm(title)
-    hits = sum(1 for w in words if w in t)
-    return hits >= max(1, (len(words) + 1) // 2)
+    """Todos los números buscados y al menos la mitad de las palabras (redondeado hacia arriba) están en el título."""
+    return loosely_matches(title, parse_query(" ".join(words)))
 
 
-def item_to_result(item: Any, source: str = "live") -> Dict[str, Any]:
+def item_to_result(item: Any, source: str = "live", words: Optional[List[str]] = None) -> Dict[str, Any]:
     best = float(item.best_price)
     normal = float(item.normal_price or 0)
     discount = round((normal - best) / normal * 100, 1) if normal > best > 0 else 0.0
+    place = relevance(item.title, parse_query(" ".join(words)), words) if words else 0
     return {
+        "relevance": ACCESSORY if place is None else place,   # calza solo en parte: al final
         "product_id": item.id,
         "store_id": item.store_id,
         "store_name": STORE_NAMES.get(item.store_id, item.store_name),
@@ -75,7 +70,7 @@ class LiveSearch:
     def start(self, query: str) -> Optional[Dict[str, Any]]:
         """Inicia (o reutiliza) una búsqueda en vivo. None si ya hay demasiadas en curso."""
         query = " ".join((query or "").split())[:MAX_QUERY_LEN]
-        words = [w for w in _norm(query).split() if len(w) >= 2]
+        words = [w for w in tokens(query) if len(w) >= 2 or w.isdigit()]
         if not words:
             raise ValueError("Búsqueda vacía")
         key = " ".join(words)
@@ -122,7 +117,7 @@ class LiveSearch:
             if job is None:
                 return 0
             for item in matched:
-                job["results"][item.id] = item_to_result(item, source="live")
+                job["results"][item.id] = item_to_result(item, words=words)
             ext = job.setdefault("external_stores", set())
             if sid not in ext and sid not in job["by_store"]:
                 ext.add(sid)
@@ -144,7 +139,7 @@ class LiveSearch:
                 job["failed"].append(store_id)
         with self._lock:
             for item in items:
-                job["results"].setdefault(item.id, item_to_result(item))
+                job["results"].setdefault(item.id, item_to_result(item, words=job["words"]))
             job["by_store"][store_id] = items
             job["done"] += 1
 
@@ -162,7 +157,7 @@ class LiveSearch:
                 with self._lock:
                     ext = job.setdefault("external_stores", set())
                     for item in matched_agg:
-                        job["results"].setdefault(item.id, item_to_result(item))
+                        job["results"].setdefault(item.id, item_to_result(item, words=job["words"]))
                         sid = (item.store_id or "").lower()
                         if sid and sid not in ext and sid not in job["stores"]:
                             job["by_store"].setdefault(sid, []).append(item)
@@ -200,7 +195,7 @@ class LiveSearch:
             job = self.jobs.get(job_id)
             if job is None:
                 return None
-            results = sorted(job["results"].values(), key=lambda r: (-r["discount_pct"], r["best_price"]))
+            results = sorted(job["results"].values(), key=lambda r: (r["relevance"], -r["discount_pct"], r["best_price"]))
             with_results = sum(1 for v in job["by_store"].values() if v)
             done = job["done"]
         return {

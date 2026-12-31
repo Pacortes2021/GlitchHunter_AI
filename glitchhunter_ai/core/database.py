@@ -70,6 +70,7 @@ from glitchhunter_ai.core.backing import (
     covered_sweep,
     STORY_WINDOW_DAYS, history_start, is_backed, last_sustained_high, parse_utc, price_story, usual_price,
 )
+from glitchhunter_ai.core.search import Term, fts_expression, normalize as _search_norm, parse_query, relevance, tokens, watch_text, watches
 
 logger = logging.getLogger("glitchhunter.database")
 
@@ -81,11 +82,8 @@ def _enum_value(value: Any) -> str:
     return str(getattr(value, "value", value))
 
 
-def _search_norm(text: Any) -> str:
-    """Minúsculas y sin tildes, para que 'cafe' encuentre 'Café'."""
-    decomposed = unicodedata.normalize("NFKD", str(text or "").lower())
-    return "".join(ch for ch in decomposed if not unicodedata.combining(ch))
-
+SEARCH_MAX_AGE_DAYS = 7      # un precio más viejo no se muestra como si fuera el de hoy
+SEARCH_FRESH_HOURS = 48      # hasta aquí se considera al día; lo más antiguo va después
 
 # Antigüedad mínima del historial para usarlo como precio base. Los errores duran minutos u horas: con 12 h,
 # un producto visto esta mañana a $500.000 y ahora a $50.000 no se detectaba.
@@ -499,6 +497,8 @@ class PriceDatabase:
                     INNER JOIN products p ON g.product_id = p.id;
                 """)
 
+        self._prepare_search_index()
+
         # Limpiar cualquier duplicado histórico al inicializar
         try:
             self.cleanup_duplicate_glitches()
@@ -511,6 +511,50 @@ class PriceDatabase:
             self.remove_legacy_unstable_products()
         except Exception:
             pass
+
+    def _prepare_search_index(self) -> None:
+        """
+        Índice de los títulos para el buscador: sin él, cada búsqueda recorre los 475.000 productos (4 a 13 s en el
+        servidor). Lo mantienen los disparadores de la tabla; aquí se crea, o se rehace si no calza con ella.
+        """
+        self._has_search_index = False
+        try:
+            with self.get_connection() as conn:
+                exists = conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'product_search';").fetchone()
+                if exists:
+                    listed = conn.execute("SELECT COUNT(*) FROM product_search_docsize;").fetchone()[0]
+                    total = conn.execute("SELECT COUNT(*) FROM products;").fetchone()[0]
+                    moved = conn.execute("""
+                        SELECT COUNT(*) FROM (SELECT rowid AS r, id FROM products ORDER BY rowid DESC LIMIT 50) p
+                        LEFT JOIN product_search ON product_search.rowid = p.r
+                        WHERE product_search.product_id IS NOT p.id;
+                    """).fetchone()[0]
+                    if listed == total and not moved:
+                        self._has_search_index = True
+                        return
+                self._begin_write(conn)
+                for trigger in ("product_search_add", "product_search_remove", "product_search_rename"):
+                    conn.execute(f"DROP TRIGGER IF EXISTS {trigger};")
+                conn.execute("DROP TABLE IF EXISTS product_search;")
+                conn.execute("CREATE VIRTUAL TABLE product_search USING fts5("
+                             "title, product_id UNINDEXED, tokenize = 'unicode61 remove_diacritics 2');")
+                conn.execute("INSERT INTO product_search (rowid, title, product_id) SELECT rowid, title, id FROM products;")
+                conn.execute("""
+                    CREATE TRIGGER product_search_add AFTER INSERT ON products BEGIN
+                        INSERT INTO product_search (rowid, title, product_id) VALUES (new.rowid, new.title, new.id);
+                    END;""")
+                conn.execute("""
+                    CREATE TRIGGER product_search_remove AFTER DELETE ON products BEGIN
+                        DELETE FROM product_search WHERE rowid = old.rowid;
+                    END;""")
+                conn.execute("""
+                    CREATE TRIGGER product_search_rename AFTER UPDATE OF title ON products WHEN old.title IS NOT new.title
+                    BEGIN
+                        UPDATE product_search SET title = new.title WHERE rowid = new.rowid;
+                    END;""")
+            self._has_search_index = True
+        except sqlite3.Error as exc:
+            logger.warning("⚠️ Buscador sin índice de títulos (será más lento): %s", exc)
 
     def _extract_product_dict(self, product: Union[ProductItem, Dict[str, Any]]) -> Dict[str, Any]:
         """Normaliza un ProductItem (Pydantic) o dict a un diccionario plano."""
@@ -1624,6 +1668,11 @@ class PriceDatabase:
         self._save_backing(results)
         return len(results)
 
+    # La categoría de una publicación, como la muestra la página ("general" es "otros")
+    _FEED_CATEGORY_SQL = (
+        "REPLACE(LOWER(COALESCE(json_extract(payload, '$.category'), json_extract(payload, '$.product.category'), '')), "
+        "'general', 'otros')")
+
     def get_feed(
         self,
         after_id: int = 0,
@@ -1635,11 +1684,16 @@ class PriceDatabase:
         active_only: bool = False,
         before_id: int = 0,
         diversify_initial: bool = False,
+        balanced: bool = False,
+        max_price: float = 0.0,
+        category: Optional[str] = None,
     ) -> List[Dict[str, Any]]:
         """
         Publicaciones del canal, de la más reciente a la más antigua; con after_id, solo las posteriores.
         Los filtros (descuento mínimo, tipo, tiendas, verified_only, active_only, before_id) permiten traer
         publicaciones específicas u ordenar la carga inicial con cuota garantizada de glitches activos.
+        Con `balanced` el límite se reparte entre las tiendas (lo más nuevo y lo más rebajado de cada una): las que
+        publican cientos de ofertas de una vez no dejan fuera a las demás.
         """
         # Las retiradas (no eran rebajas reales) no se muestran en el canal
         where, params = ["id > ?", "COALESCE(expired_reason, '') != 'withdrawn'"], [int(after_id)]
@@ -1659,6 +1713,12 @@ class PriceDatabase:
             where.append("status = 'active'")
         if verified_only:
             where.append("backing > ''")
+        if max_price > 0:
+            where.append("best_price <= ?")
+            params.append(float(max_price))
+        if category:
+            where.append(f"{self._FEED_CATEGORY_SQL} = ?")
+            params.append(category.lower())
         base_sql = """
             SELECT id, kind, product_id, store_id, best_price, discount_pct, received_at, payload,
                    status, expired_reason, status_changed_at, price_now, backing, backing_price, backing_count
@@ -1666,10 +1726,24 @@ class PriceDatabase:
         """
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            cursor.execute(
-                f"{base_sql} WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?;",
-                params + [int(limit)],
-            )
+            if balanced:
+                # Lo que bajó de verdad, no lo que dice la tienda
+                drop = ("CASE WHEN backing_price > best_price THEN (backing_price - best_price) * 100.0 / backing_price "
+                        "ELSE discount_pct END")
+                cursor.execute(f"""
+                    {base_sql} WHERE id IN (
+                        SELECT id FROM (
+                            SELECT id, ROW_NUMBER() OVER (PARTITION BY store_id ORDER BY id DESC) AS newest,
+                                   ROW_NUMBER() OVER (PARTITION BY store_id ORDER BY {drop} DESC, id DESC) AS deepest
+                            FROM offer_feed WHERE {' AND '.join(where)}
+                        ) ORDER BY MIN(newest, deepest), id DESC LIMIT ?
+                    ) ORDER BY id DESC;
+                """, params + [int(limit)])
+            else:
+                cursor.execute(
+                    f"{base_sql} WHERE {' AND '.join(where)} ORDER BY id DESC LIMIT ?;",
+                    params + [int(limit)],
+                )
             main_rows = [dict(r) for r in cursor.fetchall()]
 
             if (
@@ -1699,6 +1773,30 @@ class PriceDatabase:
                 post["payload"] = json.loads(post["payload"])
                 posts.append(post)
             return posts
+
+    def get_feed_counts(
+        self, kind: Optional[str] = None, verified_only: bool = False, active_only: bool = False,
+    ) -> Dict[str, Dict[str, int]]:
+        """Publicaciones por tienda y por categoría con esos filtros."""
+        where, params = ["COALESCE(expired_reason, '') != 'withdrawn'"], []
+        if kind in ("glitch", "deal"):
+            where.append("kind = ?")
+            params.append(kind)
+        if active_only:
+            where.append("status = 'active'")
+        if verified_only:
+            where.append("backing > ''")
+        stores: Dict[str, int] = {}
+        categories: Dict[str, int] = {}
+        with self.get_connection() as conn:
+            for store, category, n in conn.execute(
+                f"SELECT store_id, {self._FEED_CATEGORY_SQL}, COUNT(DISTINCT product_id) FROM offer_feed "
+                f"WHERE {' AND '.join(where)} GROUP BY 1, 2;", params,
+            ):
+                stores[store] = stores.get(store, 0) + n
+                if category:
+                    categories[category] = categories.get(category, 0) + n
+        return {"stores": stores, "categories": categories}
 
     def demote_feed_glitches(self, rows: List[Dict[str, Any]]) -> int:
         """Pasa a oferta publicaciones de error de precio: rows = [{id, discount_pct, payload (de oferta)}]."""
@@ -2027,20 +2125,24 @@ class PriceDatabase:
                 SELECT *, ROW_NUMBER() OVER (PARTITION BY store_id ORDER BY discount_pct DESC, product_id) AS place
                 FROM offers ORDER BY is_backed DESC, place, discount_pct DESC LIMIT ?;
             """, params + [int(limit)]).fetchall()]
-            start = (now - timedelta(days=STORY_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
-            covered = self._covered_since(conn)
-            for row in rows:
-                history = conn.execute(
-                    "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? AND price > 0 "
-                    "ORDER BY timestamp;", (row["product_id"], start),
-                ).fetchall()
-                samples = self._comparable_prices(conn, row["product_id"], history)
-                row["story"] = price_story(samples, float(row["best_price"]), now)
-                sweep = covered_sweep(row["store_id"], float(row["discount_pct"]), row["seller"])
-                since = covered.get((row["store_id"], sweep)) if sweep else None
-                if row["story"]["kind"] == "new" and since and history and str(history[0][1])[:19] > since:
-                    row["story"]["kind"] = "fresh"
+            self._attach_stories(conn, rows, now)
         return {"offers": rows, "by_store": by_store}
+
+    def _attach_stories(self, conn: sqlite3.Connection, rows: List[Dict[str, Any]], now: datetime) -> None:
+        """Agrega a cada producto `story`: qué dice nuestro historial de su precio de hoy."""
+        start = (now - timedelta(days=STORY_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        covered = self._covered_since(conn)
+        for row in rows:
+            history = conn.execute(
+                "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? AND price > 0 "
+                "ORDER BY timestamp;", (row["product_id"], start),
+            ).fetchall()
+            samples = self._comparable_prices(conn, row["product_id"], history)
+            row["story"] = price_story(samples, float(row["best_price"]), now)
+            sweep = covered_sweep(row["store_id"], float(row["discount_pct"]), row["seller"])
+            since = covered.get((row["store_id"], sweep)) if sweep else None
+            if row["story"]["kind"] == "new" and since and history and str(history[0][1])[:19] > since:
+                row["story"]["kind"] = "fresh"
 
     def outdated_ids(self, products: Sequence[ProductItem]) -> set:
         """IDs cuya lectura es más antigua que la guardada (p. ej. SoloTodo tras una lectura directa)."""
@@ -2069,35 +2171,63 @@ class PriceDatabase:
                 out.update({r[0]: float(r[1] or 0) for r in rows})
         return out
 
-    def search_products(self, query: str, limit: int = 200, only_discounted: bool = False) -> List[Dict[str, Any]]:
+    def search_products(
+        self, query: str, limit: int = 200, only_discounted: bool = False, sort: str = "deal",
+    ) -> List[Dict[str, Any]]:
         """
-        Busca en el catálogo guardado (todas las tiendas leídas): todas las palabras deben estar en el
-        título, sin importar mayúsculas ni tildes. Ordena por descuento.
+        Busca en el catálogo guardado, sin importar mayúsculas, tildes ni plurales (ver core/search.py). Primero el
+        producto y después sus accesorios; dentro de cada grupo, `sort`: 'deal' (lo que bajó de verdad y luego el %
+        que anuncia la tienda) o 'price' (más barato). Cada resultado trae `relevance` y `story`.
         """
-        words = [w for w in re.split(r"\s+", _search_norm(query).strip()) if len(w) >= 2][:6]
-        if not words:
+        asked = tokens(query)
+        if len("".join(asked)) < 2:
             return []
-        best = self._BEST_SQL
-        sql = f"""
-            SELECT p.id AS product_id, p.store_id, p.title, p.category, p.url, p.image_url,
-                   p.current_price, p.card_price, p.normal_price, {best} AS best_price,
-                   CASE WHEN p.normal_price > {best} AND p.normal_price > 0
-                        THEN ROUND((p.normal_price - {best}) / p.normal_price * 100, 1) ELSE 0 END AS discount_pct,
-                   p.last_updated
-            FROM products p
-            WHERE (p.in_stock IS NULL OR p.in_stock = 1)
-        """
-        params: list = []
-        for w in words:
-            sql += " AND search_norm(p.title) LIKE ?"
-            params.append(f"%{w}%")
-        if only_discounted:
-            sql += f" AND p.normal_price > {best}"
-        sql += " ORDER BY discount_pct DESC, best_price ASC LIMIT ?"
-        params.append(int(limit))
+        rows = self._search_rows(parse_query(query), asked, only_discounted)
+        if not rows:
+            rows = self._search_rows(parse_query(query, typing=True), asked, only_discounted)
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        fresh = (now - timedelta(hours=SEARCH_FRESH_HOURS)).strftime("%Y-%m-%d %H:%M:%S")
+
+        def order(r: Dict[str, Any]) -> tuple:
+            place = (r["relevance"], str(r["last_updated"])[:19] < fresh)
+            if sort == "price":
+                return place + (r["best_price"], -r["discount_pct"])
+            return place + (not r["is_backed"], -r["discount_pct"], r["best_price"])
+
+        rows = sorted(rows, key=order)[:int(limit)]
         with self.get_connection() as conn:
-            conn.create_function("search_norm", 1, _search_norm, deterministic=True)
-            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+            self._attach_stories(conn, rows, now)
+        if sort != "price":   # sin rebaja no hay nada que confirmar
+            rows.sort(key=lambda r: order(r)[:2] + (r["story"]["kind"] != "real",) + order(r)[2:])
+        return rows
+
+    def _search_rows(self, terms: List[Term], asked: List[str], only_discounted: bool) -> List[Dict[str, Any]]:
+        best = self._BEST_SQL
+        since = (datetime.now(timezone.utc) - timedelta(days=SEARCH_MAX_AGE_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+        indexed = getattr(self, "_has_search_index", False)
+        source = "product_search CROSS JOIN products p ON p.id = product_search.product_id" if indexed else "products p"
+        where = ["product_search MATCH ?"] if indexed else []
+        params: List[Any] = [fts_expression(terms)] if indexed else []
+        where += ["(p.in_stock IS NULL OR p.in_stock = 1)", "p.current_price > 0", "p.last_updated >= ?"]
+        params.append(since)
+        if only_discounted:
+            where.append(f"p.normal_price > {best}")
+        with self.get_connection() as conn:
+            found = conn.execute(f"""
+                WITH backed AS (SELECT DISTINCT product_id FROM offer_feed WHERE backing > '' AND status = 'active')
+                SELECT p.id AS product_id, p.store_id, p.title, p.category, p.url, p.image_url, p.seller,
+                       p.current_price, p.card_price, p.normal_price, {best} AS best_price,
+                       CASE WHEN p.normal_price > {best} AND p.normal_price > 0
+                            THEN ROUND((p.normal_price - {best}) / p.normal_price * 100, 1) ELSE 0 END AS discount_pct,
+                       p.last_updated, p.id IN (SELECT product_id FROM backed) AS is_backed
+                FROM {source} WHERE {' AND '.join(where)};
+            """, params).fetchall()
+        rows = []
+        for row in found:
+            place = relevance(row["title"], terms, asked)
+            if place is not None:
+                rows.append({**dict(row), "relevance": place})
+        return rows
 
     def mark_telegram_sent(self, alert_id: str) -> bool:
         """Marca una alerta como despachada por Telegram."""
@@ -2343,10 +2473,10 @@ class PriceDatabase:
         """Verifica si el producto coincide con la watchlist (y con `max_price` si fue configurado)."""
         if not title:
             return False
-        t_lower = title.lower()
+        text = watch_text(title)
         entries = self.get_watchlist_entries()
         for entry in entries:
-            if entry["keyword"] in t_lower:
+            if watches(entry["keyword"], text):
                 cap = entry["max_price"]
                 if cap is None or price is None or price <= cap:
                     return True

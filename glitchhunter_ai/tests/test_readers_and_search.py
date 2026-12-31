@@ -212,7 +212,7 @@ def test_live_search_runs_all_stores_and_saves_results(tmp_path):
     db.init_db()
     reader = MagicMock()
     reader.search.side_effect = lambda store, q: (
-        [_product(f"{store}-1", store=store, title="Audífonos Sony")] if store in ("sony", "falabella") else []
+        [_product(f"{store}-1", store=store, title="Audífonos Sony")] if store in ("sony", "ripley") else []
     )
     pipeline = GlitchHuntingPipeline(db=db, direct_reader=reader)
     pipeline.telegram_dispatcher.send_alert = MagicMock(return_value=True)
@@ -225,7 +225,7 @@ def test_live_search_runs_all_stores_and_saves_results(tmp_path):
             break
         time.sleep(0.05)
     assert snap["finished"] and snap["done_stores"] == snap["total_stores"] == len(search.stores)
-    assert {r["product_id"] for r in snap["results"]} == {"sony-1", "falabella-1"}
+    assert {r["product_id"] for r in snap["results"]} == {"sony-1", "ripley-1"}
     assert snap["results"][0]["source"] == "live" and snap["results"][0]["discount_pct"] == 50.0
     for _ in range(100):   # lo encontrado queda guardado en el catálogo
         if db.get_product("sony-1"):
@@ -240,7 +240,9 @@ def test_search_endpoints(monkeypatch):
 
     client = TestClient(server.app)
     monkeypatch.setattr(server.db, "search_products", MagicMock(return_value=[
-        {"product_id": "sony-a", "store_id": "sony", "title": "Audífonos", "best_price": 1, "discount_pct": 10}
+        {"product_id": "sony-a", "store_id": "sony", "title": "Audífonos", "best_price": 1, "discount_pct": 10,
+         "last_updated": "2026-01-01 00:00:00",
+         "story": {"kind": "new", "since": datetime(2026, 1, 1), "days": 1.0, "usual": None, "drop_pct": None}}
     ]))
     res = client.get("/api/search", params={"q": "audifonos"})
     assert res.status_code == 200 and res.json()["results"][0]["source"] == "radar"
@@ -262,15 +264,15 @@ def test_search_without_results_does_not_pause_store():
     reader = DirectStoreReader(client=client, backoff=StoreBackoff(clock=_Clock()))
     client.get.return_value = page("<html><p>Tu búsqueda no obtuvo resultados.</p></html>")
     assert reader.search("weplay", "freidora") == []
-    assert reader.search("falabella", "zzzz") == []
-    assert not reader.backoff.is_paused("weplay") and not reader.backoff.is_paused("falabella")
+    assert reader.search("ripley", "zzzz") == []
+    assert not reader.backoff.is_paused("weplay") and not reader.backoff.is_paused("ripley")
     # Una verificación anti-bot o un 403 sí pausan la tienda
     client.get.return_value = page("<html>Please complete the captcha</html>")
     reader.search("weplay", "freidora")
     assert reader.backoff.is_paused("weplay")
     client.get.return_value = page("", status=403)
-    reader.search("falabella", "tv")
-    assert reader.backoff.is_paused("falabella")
+    reader.search("ripley", "tv")
+    assert reader.backoff.is_paused("ripley")
 
 
 # ---------------------------------------------------------------- alertas sin descuento

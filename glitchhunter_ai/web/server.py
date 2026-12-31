@@ -76,6 +76,7 @@ from glitchhunter_ai.core.continuous_reader import ContinuousReader
 from glitchhunter_ai.core.forwarder import Forwarder
 from glitchhunter_ai.core.live_search import LiveSearch
 from glitchhunter_ai.core.pipeline import MAJOR_RETAIL_STORES, GlitchHuntingPipeline, PipelineBusyError
+from glitchhunter_ai.core.search import watch_pattern, watch_text, watches
 from glitchhunter_ai.core.price_signals import _is_retail_price_point, active_event, is_odd_price, parse_event_windows, risk_tier, price_lag_label
 from glitchhunter_ai.core.store_health import global_store_health
 from glitchhunter_ai.notifications.telegram_bot import TelegramAlertDispatcher
@@ -501,10 +502,10 @@ def _match_watchlist_entries(
     if not title:
         return False
     wl = entries if entries is not None else db.get_watchlist_entries()
-    t_lower = title.lower()
+    text = watch_text(title)
     for entry in wl:
-        kw = str(entry.get("keyword") or "").lower()
-        if kw and kw in t_lower:
+        kw = str(entry.get("keyword") or "")
+        if kw and watches(kw, text):
             cap = entry.get("max_price")
             if cap is None or best_price is None or best_price <= float(cap):
                 return True
@@ -890,6 +891,9 @@ def format_feed_post(
     return card
 
 
+WATCHLIST_SCAN_LIMIT = 10000   # publicaciones entre las que se buscan las vigiladas
+
+
 @app.get("/api/feed")
 async def get_feed(
     after_id: int = Query(0, ge=0, le=2**62, description="Solo publicaciones con id mayor a este (para traer únicamente lo nuevo)"),
@@ -900,6 +904,10 @@ async def get_feed(
     stores: Optional[str] = Query(None, max_length=2000, description="Tiendas separadas por coma"),
     verified_only: bool = Query(False, description="Solo ofertas con respaldo real verificado"),
     active_only: bool = Query(False, description="Solo publicaciones vigentes"),
+    max_price: float = Query(0, ge=0, description="Precio máximo (0 = sin tope)"),
+    watchlist: bool = Query(False, description="Solo lo que calza con la watchlist"),
+    category: Optional[str] = Query(None, max_length=60, description="Categoría del radar"),
+    balanced: bool = Query(False, description="Reparte el límite entre las tiendas en vez de traer solo lo más nuevo"),
 ):
     """
     Canal de ofertas: cada oferta se publica una sola vez, con su precio y hora de recepción.
@@ -910,7 +918,7 @@ async def get_feed(
     def _load() -> List[Dict[str, Any]]:
         posts = db.get_feed(
             after_id=after_id,
-            limit=limit,
+            limit=WATCHLIST_SCAN_LIMIT if watchlist else limit,
             min_discount=min_discount,
             kind=kind,
             stores=store_list,
@@ -918,8 +926,14 @@ async def get_feed(
             active_only=active_only,
             before_id=before_id,
             diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list),
+            balanced=balanced and not watchlist,
+            max_price=max_price,
+            category=category,
         )
         wl_entries = db.get_watchlist_entries()
+        if watchlist:
+            posts = [p for p in posts if _match_watchlist_entries(
+                str((p["payload"].get("product") or p["payload"]).get("title") or ""), p["best_price"], wl_entries)][:limit]
         db.attach_real_references(posts)
         return _attach_feedback_votes([format_feed_post(p, watchlist_entries=wl_entries) for p in posts])
 
@@ -935,20 +949,27 @@ def _third_party_seller(row: Dict[str, Any]) -> Optional[str]:
     return seller if seller and seller.lower() not in own else None
 
 
+def _checked_story(row: Dict[str, Any]) -> Dict[str, Any]:
+    """Lo que nuestro historial dice de un precio, listo para la página."""
+    story = row["story"]
+    return {
+        "story": story["kind"], "since": story["since"].replace(tzinfo=timezone.utc).isoformat(), "days": story["days"],
+        "usual": story["usual"], "drop_pct": story["drop_pct"],
+    }
+
+
 def format_store_offer(row: Dict[str, Any], watchlist_entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
     """Producto que la tienda anuncia rebajado, con el formato de tarjeta del canal y `store_offer` con lo comprobado."""
-    story = row["story"]
-    since = story["since"].replace(tzinfo=timezone.utc).isoformat()
+    checked = _checked_story(row)
     card = format_feed_post({
         "id": -int(row["row_id"]),   # negativo: no es una publicación del canal
         "kind": "deal", "product_id": row["product_id"], "store_id": row["store_id"], "best_price": row["best_price"],
-        "discount_pct": row["discount_pct"], "received_at": since, "payload": row, "real_reference": None,
+        "discount_pct": row["discount_pct"], "received_at": checked["since"], "payload": row, "real_reference": None,
     }, watchlist_entries=watchlist_entries)
     card["price_lag_label"] = None
     card["store_offer"] = {
         "discount_pct": round(float(row["discount_pct"]), 1),
-        "story": story["kind"], "since": since, "days": story["days"],
-        "usual": story["usual"], "drop_pct": story["drop_pct"], "seller": _third_party_seller(row),
+        **checked, "seller": _third_party_seller(row),
         "seen_at": parse_utc(row["timestamp"]).replace(tzinfo=timezone.utc).isoformat(),
     }
     return card
@@ -975,6 +996,18 @@ async def get_store_offers(
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _load)
+
+
+@app.get("/api/feed/counts")
+async def get_feed_counts(
+    kind: Optional[str] = Query(None, pattern="^(glitch|deal)$"),
+    verified_only: bool = Query(False),
+    active_only: bool = Query(False),
+):
+    """Cuántas publicaciones hay en cada tienda y categoría, aunque la página solo haya cargado una parte."""
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(
+        None, lambda: db.get_feed_counts(kind=kind, verified_only=verified_only, active_only=active_only))
 
 
 @app.get("/api/feed/status")
@@ -1006,6 +1039,8 @@ def _local_search_result(row: Dict[str, Any]) -> Dict[str, Any]:
     out = dict(row)
     out["store_name"] = STORE_NAMES.get(row["store_id"]) or DIRECT_STORE_NAMES.get(row["store_id"], row["store_id"])
     out["source"] = "radar"
+    out.update(_checked_story(row), seller=_third_party_seller(row))
+    out["seen_at"] = parse_utc(row["last_updated"]).replace(tzinfo=timezone.utc).isoformat()
     return out
 
 
@@ -1013,11 +1048,16 @@ def _local_search_result(row: Dict[str, Any]) -> Dict[str, Any]:
 async def search_catalog(
     q: str = Query(..., min_length=2, max_length=60, description="Texto a buscar en los títulos"),
     only_discounted: bool = Query(False, description="Solo productos con descuento"),
+    sort: str = Query("deal", pattern="^(deal|price)$", description="deal: mejor rebaja primero; price: más barato primero"),
     limit: int = Query(200, ge=1, le=500),
 ):
-    """Búsqueda instantánea en todo el catálogo que el radar ya leyó (no solo en las ofertas publicadas)."""
+    """
+    Búsqueda instantánea en todo el catálogo que el radar ya leyó (no solo en las ofertas publicadas). El producto va
+    antes que sus accesorios (`relevance`), y `story` dice si nuestro historial confirma la rebaja.
+    """
     loop = asyncio.get_running_loop()
-    rows = await loop.run_in_executor(None, lambda: db.search_products(q, limit=limit, only_discounted=only_discounted))
+    rows = await loop.run_in_executor(
+        None, lambda: db.search_products(q, limit=limit, only_discounted=only_discounted, sort=sort))
     return {"query": q, "count": len(rows), "results": [_local_search_result(r) for r in rows]}
 
 
@@ -1466,7 +1506,7 @@ def _watchlist_response(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     entries = db.get_watchlist_entries()
     out: Dict[str, Any] = {
         "keywords": [e["keyword"] for e in entries],
-        "entries": entries,
+        "entries": [{**e, "pattern": watch_pattern(e["keyword"])} for e in entries],
     }
     if extra:
         out.update(extra)
