@@ -32,6 +32,12 @@ def _add(db, pid, store, title, price):
     ("Refrigerador ES50WB 522L", "Visita y Conexión Refrigerador ES50WB", False),
     ("Tarjeta de Video PNY RTX A1000", "Computador HP Z2 RTX A1000 8G", False),
     ("Monitor ViewSonic VA240A-H 24\"", "Monitor Viewsonic VA240A-H", True),
+    # Misma serie de notebook, otro procesador u otra memoria
+    ("Notebook Dell Pro 14 PC14250 Intel Core Ultra 5 225U RAM 16 GB 512 GB SSD",
+     "Notebook - Dell Pro 14 PC14250 - Intel Core Ultra 5 235U - RAM 16 GB DDR5 - SSD 512 GB", False),
+    ("Notebook HP 14-ep1330la Intel Core 3 100U 8GB RAM 512GB", "Notebook, 14-ep1330la, Intel Core i3-100U, 8GB RAM, 512GB SSD", True),
+    ("Notebook Lenovo V14 Ryzen 5 7520U 8GB RAM 512GB SSD", "Notebook Lenovo V14 Ryzen 5 7520U 16GB RAM 512GB SSD", False),
+    ("Notebook HP 15-fd0100la Core 5 512GB SSD", "Notebook HP 15-fd0100la Core 5 120U 512GB SSD", True),
 ])
 def test_comparable_products(a, b, same):
     assert comparable_products(a, b) is same
@@ -41,6 +47,9 @@ def test_chipset_wifi_class_and_shoes_are_not_models():
     assert extract_model_code("Placa Madre MSI X870E GAMING PLUS WIFI Socket AM5") != "X870E"
     assert extract_model_code("Router Mercusys MR80X Wi-Fi 6 AX3000 Doble Banda") != "AX3000"
     assert extract_model_code("Zapatilla Le Coq Sportif R1000 W Bijoux") is None
+    # La tarjeta de video de una estación de trabajo no es su modelo; suelta, sí
+    assert extract_model_code("Computador HP Z2 SFF G1i Ultra 7-265 RTX A1000 8G") != "A1000"
+    assert extract_model_code("Tarjeta de Video PNY RTX A1000 8GB") == "A1000"
 
 
 def test_reference_does_not_ignore_a_cheap_store():

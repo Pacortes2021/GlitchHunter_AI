@@ -1616,7 +1616,7 @@ class PriceDatabase:
         with self.get_connection() as conn:
             usual = self._usual_price(conn, product_id, published)
         min_days = ERROR_BACKED_MIN_DAYS if kind == "glitch" else BACKED_MIN_DAYS
-        if usual and usual["days"] >= min_days and is_backed(best, usual["price"]):
+        if usual and usual["seen"] >= min_days and is_backed(best, usual["price"]):
             return {"source": "historial", "price": usual["price"], "count": int(usual["days"] + 0.5)}
         if not use_market:
             return None

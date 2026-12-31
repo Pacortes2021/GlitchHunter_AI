@@ -69,6 +69,18 @@ def test_backing_needs_a_week_of_history_and_a_real_drop(db):
     assert [p["product_id"] for p in db.get_feed(verified_only=True)] == ["confirmada"]
 
 
+def test_a_short_price_rise_is_not_the_usual_price(db):
+    # Reloj de Falabella: 199.990, dos días a 369.990 y "rebajado" a 229.990. Lo conocíamos hacía 12 días
+    points = ((16, 369990), (8, 199990), (7, 199990), (6, 369990), (5, 369990), (4.1, 369990), (4, 229990))
+    _product(db, "reloj", 229990, title="Reloj GT")
+    _history(db, "reloj", *points)
+    assert db.find_backing("reloj", "falabella", "Reloj GT", 229990, published=NOW - timedelta(days=4)) is None
+    # Leído pocas veces, pero siempre al mismo precio: se mantuvo entre una lectura y otra
+    _product(db, "mueble", 200000, title="Mueble")
+    _history(db, "mueble", (20, 300000), (12, 300000), (1, 300000))
+    assert db.find_backing("mueble", "falabella", "Mueble", 200000)["price"] == 300000
+
+
 def test_market_backing_uses_the_cheapest_other_store(db):
     title = "Notebook HP 15-fd0100la 16GB 512GB"
     for store, price in (("paris", 500000), ("ripley", 900000), ("pcfactory", 950000)):
