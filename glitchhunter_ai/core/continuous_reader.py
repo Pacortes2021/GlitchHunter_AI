@@ -29,6 +29,7 @@ logger = logging.getLogger("GlitchHunter.Readers")
 
 SHOPIFY_KEY = "shopify"
 SHOPIFY_LANE = "turno"
+PROGRESS_STATE = "reader_progress"   # por dónde va cada recorrido (tabla radar_state)
 RECHECK_KEY = "vigencia"
 RECHECK_LANE = "turno"
 RECHECK_SECONDS = 60.0        # cada cuánto se releen ofertas publicadas que ninguna lectura ha visto hace horas
@@ -94,12 +95,28 @@ class ContinuousReader:
         self.pool = ThreadPoolExecutor(max_workers=max(2, workers), thread_name_prefix="lector")
         if hasattr(pipeline, "note_lap"):
             self.reader.lap_listener = pipeline.note_lap
+        self._restore_progress()
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._stats_lock = threading.Lock()
         self._kw_lock = threading.Lock()
         self._kw_cursor: Dict[str, int] = {}
         self._minute = {"reads": 0, "products": 0, "fresh": 0, "alerts": 0}
+
+    # --- avance de los recorridos --------------------------------------------------
+    def _restore_progress(self) -> None:
+        try:
+            saved = self.pipeline.db.get_state(PROGRESS_STATE)
+            if saved:
+                self.reader.restore_progress(saved)
+        except Exception as exc:
+            logger.warning("⚠️ No se pudo retomar el avance de los recorridos: %s", exc)
+
+    def _save_progress(self) -> None:
+        try:
+            self.pipeline.db.set_state(PROGRESS_STATE, self.reader.export_progress())
+        except Exception as exc:
+            logger.warning("⚠️ No se pudo guardar el avance de los recorridos: %s", exc)
 
     # --- lectura de un carril ------------------------------------------------------
     def _fetch_with_calls(self, store_id: str, lane: str) -> Tuple[List, int]:
@@ -253,6 +270,7 @@ class ContinuousReader:
                 if now - last_stats >= 60:
                     last_stats = now
                     self._log_minute()
+                    self.pool.submit(self._save_progress)
             except Exception as exc:
                 logger.error("❌ Error en el planificador de lectores: %s", exc)
             self._stop.wait(1.0)

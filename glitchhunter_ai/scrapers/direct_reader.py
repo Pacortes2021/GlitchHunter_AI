@@ -246,6 +246,7 @@ VTEX_HOT_MAX_OFFSET = 200    # rota las primeras 4 páginas (200 productos) de m
 VTEX_DEEP_DISCOUNT = 40.0    # además, un turno de cada dos sigue más atrás mientras haya descuentos así
 # Tiendas de html_stores.py
 HTML_PAGES_PER_CYCLE = 3
+HTML_BIG_CATALOGS = {"hites": 6}   # cerca de mil páginas: con 3 por turno no se completa en un día
 HTML_HOT_MAX_PAGES = 3
 HTML_MAX_PAGES = 200
 HTML_MIN_NEW_PER_PAGE = 4    # con menos productos nuevos, la sección terminó
@@ -1688,6 +1689,19 @@ def _split_price_range(price_range: Tuple[int, int]) -> Optional[List[Tuple[int,
     return [(low, middle), (middle + 1, high)] if low < middle < high else None
 
 
+# Por dónde va cada recorrido: se guarda para retomarlo tras un reinicio. Partiendo siempre de cero, las últimas secciones
+# de las tiendas grandes no llegaban a leerse nunca
+_PROGRESS_FIELDS = (
+    "_catalog_cursor", "_catalog_pages", "_vtex_ranges", "_vtex_range_idx", "_big_discount_cursor", "_paris_sweep_cursor",
+    "_own_discount_cursor", "_section_cursor", "_top_cursor", "_magento_cursor", "_magento_page_size", "_plain_sections",
+)
+_PROGRESS_LISTS = ("_vtex_ranges", "_plain_sections")   # sus valores son listas que el recorrido modifica
+
+
+def _as_tuples(value: Any) -> Any:
+    return tuple(_as_tuples(v) for v in value) if isinstance(value, list) else value
+
+
 class DirectStoreReader:
     """Consulta directa de Falabella y Ripley con freno automático ante bloqueos."""
 
@@ -1736,6 +1750,19 @@ class DirectStoreReader:
         self._shopify_hot_next = False         # alterna turnos de carril rápido y de recorrido
         self._shopify_sale: Dict[str, Optional[str]] = {}   # colección de ofertas (None = no tiene)
         self.clock: Callable[[], float] = time.monotonic
+
+    # --- Avance de los recorridos ----------------------------------------------
+    def export_progress(self) -> str:
+        """Por dónde va cada recorrido, para retomarlo con `restore_progress` después de un reinicio."""
+        return json.dumps({name: dict(getattr(self, name)) for name in _PROGRESS_FIELDS})
+
+    def restore_progress(self, raw: str) -> None:
+        for name, saved in json.loads(raw).items():
+            if name not in _PROGRESS_FIELDS:
+                continue
+            for key, value in saved.items():
+                value = _as_tuples(value)
+                getattr(self, name)[key] = list(value) if name in _PROGRESS_LISTS else value
 
     # --- PC Factory (API JSON) -------------------------------------------------
     def _pcfactory_query(self, params: Dict[str, Any]) -> Optional[Dict[str, Any]]:
@@ -2034,7 +2061,7 @@ class DirectStoreReader:
         sections = HTML_STORES[store_id].sections
         section_idx, page = self._magento_cursor.get(store_id, (0, 1))
         collected: List[ProductItem] = []
-        for _ in range(HTML_PAGES_PER_CYCLE):
+        for _ in range(HTML_BIG_CATALOGS.get(store_id, HTML_PAGES_PER_CYCLE)):
             items = self._html_page(store_id, sections[section_idx % len(sections)], page)
             if items is None:
                 break
