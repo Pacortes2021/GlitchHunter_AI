@@ -271,7 +271,7 @@ _SHOPIFY_SALE_RE = re.compile(
 def supports_live_search(store_id: str) -> bool:
     """Tiendas cuyo buscador propio se puede consultar (DirectStoreReader.search devuelve resultados)."""
     return (store_id in VTEX_STORES or store_id in MAGENTO_SEARCH_STORES
-            or store_id in ("falabella", "ripley", "paris", "pcfactory"))
+            or store_id in ("ripley", "paris", "pcfactory"))   # Falabella rechaza /search con 403 y la pausa frenaba su lectura
 
 
 def magento_has_sale_section(store_id: str) -> bool:
@@ -2715,9 +2715,9 @@ class DirectStoreReader:
         if store_id in VTEX_STORES:
             result = self._vtex_query(store_id, params={"ft": keyword.strip(), "_from": 0, "_to": VTEX_PAGE_SIZE - 1})
             return result[0] if result else []
-        if store_id == "falabella":
-            url = f"{STORE_BASE['falabella']}/falabella-cl/search?Ntt={q}"
-        elif store_id == "ripley":
+        if not supports_live_search(store_id):
+            return []
+        if store_id == "ripley":
             url = f"{STORE_BASE['ripley']}/search/{q}"
         elif store_id == "paris":
             url = f"{STORE_BASE['paris']}/search?q={q}"

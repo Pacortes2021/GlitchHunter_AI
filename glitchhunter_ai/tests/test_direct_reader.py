@@ -123,20 +123,20 @@ def test_backoff_pauses_store_after_block_and_resumes():
     reader = DirectStoreReader(client=client, backoff=backoff)
 
     client.get.return_value = _resp(429)
-    assert reader.search("falabella", "rtx 4070") == []
+    assert reader.fetch_category("falabella", "smartphones") == []
     assert backoff.is_paused("falabella")
     # Otras tiendas no se ven afectadas
     assert not backoff.is_paused("ripley")
 
     # Mientras está en pausa no se vuelve a consultar la tienda
     client.get.reset_mock()
-    assert reader.search("falabella", "rtx 4070") == []
+    assert reader.fetch_category("falabella", "smartphones") == []
     client.get.assert_not_called()
 
     # Pasada la pausa, una respuesta válida la reactiva y reinicia la espera
     clock.t += 601
     client.get.return_value = _resp(200, _fixture("falabella_listing.html"))
-    assert len(reader.search("falabella", "galaxy")) == 3
+    assert len(reader.fetch_category("falabella", "smartphones")) == 3
     assert not backoff.is_paused("falabella")
 
 

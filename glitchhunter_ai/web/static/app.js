@@ -188,6 +188,7 @@
     unreadStores: [], // tiendas sin ninguna lectura en el último día
     storeOffers: new Map(), // product.id -> { post, el, derived } de lo que anuncian las tiendas con el % elegido
     storeTotals: {},      // tienda -> cuántos productos anuncia con ese %
+    feedCounts: { stores: {}, categories: {} },   // lo publicado en total, aunque la página cargue una parte
     storeLoading: false,
     lastCounts: [0, 0],   // [que calzan, a la vista] del último filtrado
     lastFeedId: 0,
@@ -1017,9 +1018,15 @@
       if (e.derived.category) catCounts.set(e.derived.category, (catCounts.get(e.derived.category) || 0) + 1);
     });
 
+    const atLeast = (counts, totals) => Object.entries(totals || {})
+      .forEach(([id, n]) => counts.set(id, Math.max(n, counts.get(id) || 0)));
+    if (!storeMode()) {
+      atLeast(storeCounts, state.feedCounts.stores);
+      atLeast(catCounts, state.feedCounts.categories);
+    }
     // Con un % elegido el servidor ya contó todo lo de cada tienda, también de las que no están seleccionadas
     if (storeMode() && !state.filters.verifiedOnly) {
-      Object.entries(state.storeTotals).forEach(([id, n]) => storeCounts.set(id, Math.max(n, storeCounts.get(id) || 0)));
+      atLeast(storeCounts, state.storeTotals);
     }
     const storeWrap = $('store-chips');
     if (storeWrap) {
@@ -1148,6 +1155,7 @@
     state.appliedSort = 'recent';
     renderFilterChips();
     applyFilters();
+    loadFeedCounts();
     if (storeMode()) await loadStoreOffers();
   }
 
@@ -1161,9 +1169,28 @@
     if (f.kind !== 'all') params.set('kind', f.kind);
     if (f.minDiscount) params.set('min_discount', String(f.minDiscount));
     if (f.stores.length) params.set('stores', f.stores.join(','));
+    if (f.maxPrice) params.set('max_price', String(f.maxPrice));
+    if (f.category) params.set('category', f.category);
+    if (f.watchlistOnly) params.set('watchlist', 'true');
     if (f.verifiedOnly) params.set('verified_only', 'true');
     if (f.hideExpired) params.set('active_only', 'true');
+    if (!f.stores.length) params.set('balanced', 'true');   // que una tienda con cientos de ofertas no tape a las demás
     return params;
+  }
+
+  let countsSeq = 0;
+  /** Cuántas ofertas hay en cada tienda y categoría: la página solo carga una parte. */
+  async function loadFeedCounts() {
+    const f = state.filters;
+    const params = new URLSearchParams();
+    if (f.kind !== 'all') params.set('kind', f.kind);
+    if (f.verifiedOnly) params.set('verified_only', 'true');
+    if (f.hideExpired) params.set('active_only', 'true');
+    const seq = ++countsSeq;
+    const data = await fetch(`/api/feed/counts?${params}`).then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (seq !== countsSeq || !data) return;
+    state.feedCounts = { stores: data.stores || {}, categories: data.categories || {} };
+    if (!storeMode()) renderFilterChips();
   }
 
   let storeSeq = 0;
@@ -1224,6 +1251,7 @@
 
   let matchingSeq = 0;
   async function loadMatching() {
+    loadFeedCounts();
     const params = matchingParams(MATCHING_LIMIT);
     const seq = ++matchingSeq;
     try {
@@ -1441,7 +1469,8 @@
     if (Array.isArray(data && data.entries)) {
       return data.entries.map(e => ({
         keyword: String(e.keyword || '').toLowerCase(),
-        max_price: e.max_price ? Number(e.max_price) : null
+        max_price: e.max_price ? Number(e.max_price) : null,
+        pattern: e.pattern || null
       })).filter(e => e.keyword);
     }
     return (Array.isArray(data && data.keywords) ? data.keywords : []).map(k => ({
@@ -1451,11 +1480,11 @@
   }
 
   function refreshFeedWatchlistMatches() {
+    // Misma expresión que usa el servidor (core/search.py): palabras completas, "ps5" no es "FPS50"
+    const watched = state.watchlistEntries.filter(w => w.pattern).map(w => [new RegExp(w.pattern), w.max_price]);
     state.posts.forEach(entry => {
-      const title = String((entry.post.product && entry.post.product.title) || '').toLowerCase();
-      const matched = state.watchlistEntries.some(w =>
-        title.includes(w.keyword) && (!w.max_price || entry.derived.best <= w.max_price)
-      );
+      const title = normalizeText((entry.post.product && entry.post.product.title) || '').replace(/['’`´]/g, '');
+      const matched = watched.some(([re, max]) => re.test(title) && (!max || entry.derived.best <= max));
       if (Boolean(entry.post.is_watchlist_match) !== matched) {
         entry.post.is_watchlist_match = matched;
         const tagsWrap = entry.el.querySelector('.tags');
@@ -1930,7 +1959,9 @@
   // buscador propio de cada tienda compatible (con Enter o "Buscar en vivo").
   // ---------------------------------------------------------------------------
   const DEEP_PAGE = 40;
-  const deep = { query: '', local: [], live: new Map(), jobId: null, liveQuery: '', pollTimer: null, shown: DEEP_PAGE, seq: 0, liveInfo: null };
+  const DEEP_LIMIT = 300;
+  const DEEP_FRESH_MS = 48 * 3600 * 1000;
+  const deep = { query: '', local: [], live: new Map(), jobId: null, liveQuery: '', pollTimer: null, shown: DEEP_PAGE, seq: 0, liveInfo: null, loading: false, failed: false };
 
   function deepSetStatus(text) { const el = $('deep-status'); if (el) el.textContent = text; }
 
@@ -1943,15 +1974,41 @@
     bar.style.width = `${Math.round((done / total) * 100)}%`;
   }
 
+  /** 0: bajó de verdad; 1: el resto. Un precio leído hace más de dos días va después de los de hoy. */
+  function deepOrder(r) {
+    const old = r.seen_at && Date.now() - Date.parse(r.seen_at) > DEEP_FRESH_MS ? 1 : 0;
+    return [Number(r.relevance) || 0, old, r.story === 'real' ? 0 : 1];
+  }
+
   function deepMerged() {
     const byId = new Map();
     for (const r of deep.local) byId.set(r.product_id, r);
-    if (deep.liveQuery === deep.query) for (const [id, r] of deep.live) byId.set(id, r);
+    if (deep.liveQuery === deep.query) {
+      for (const [id, r] of deep.live) {
+        const known = byId.get(id);
+        // Lo que sabemos del historial vale mientras el precio en vivo sea el mismo
+        byId.set(id, known && Number(known.best_price) === Number(r.best_price) ? { ...known, ...r, seen_at: null } : r);
+      }
+    }
     let rows = [...byId.values()];
-    const onlyDiscount = $('deep-only-discount') && $('deep-only-discount').checked;
-    if (onlyDiscount) rows = rows.filter(r => Number(r.discount_pct) > 0);
-    rows.sort((a, b) => (Number(b.discount_pct) - Number(a.discount_pct)) || (Number(a.best_price) - Number(b.best_price)));
-    return rows;
+    if (deepOnlyDiscount()) rows = rows.filter(r => Number(r.discount_pct) > 0);
+    const byPrice = deepSort() === 'price';
+    return rows.map(r => [r, deepOrder(r)]).sort(([a, ka], [b, kb]) => {
+      const place = (ka[0] - kb[0]) || (ka[1] - kb[1]);
+      if (place) return place;
+      const price = Number(a.best_price) - Number(b.best_price);
+      const off = Number(b.discount_pct) - Number(a.discount_pct);
+      return byPrice ? price || off : (ka[2] - kb[2]) || off || price;
+    }).map(([r]) => r);
+  }
+
+  function deepOnlyDiscount() { const el = $('deep-only-discount'); return Boolean(el && el.checked); }
+  function deepSort() { const el = $('deep-sort'); return el ? el.value : 'deal'; }
+
+  /** Qué dice nuestro historial del precio (sin rebaja anunciada solo interesa si bajó). */
+  function deepStoryHtml(r) {
+    if (!r.story || (r.story !== 'real' && !(Number(r.discount_pct) > 0))) return '';
+    return storyTag(r, Number(r.best_price));
   }
 
   function deepItemHtml(r) {
@@ -1966,7 +2023,8 @@
       ${img}
       <div class="deep-main">
         <a class="deep-name" href="${sanitizeAttrUrl(r.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(r.title)}</a>
-        <div class="deep-meta"><span class="deep-store">${escapeHtml(store)}</span>${r.source === 'live' ? '<span class="deep-live">en vivo</span>' : ''}</div>
+        <div class="deep-meta"><span class="deep-store">${escapeHtml(store)}</span>${r.source === 'live' ? '<span class="deep-live">en vivo</span>' : r.seen_at ? `<span>precio visto ${escapeHtml(formatRelative(r.seen_at))}</span>` : ''}</div>
+        ${deepStoryHtml(r)}
       </div>
       <div class="deep-price"><strong>${formatCLP(r.best_price)}</strong>${normal}${off > 0 ? `<span class="deep-off${off >= 65 ? ' is-big' : ''}">-${off}%</span>` : ''}</div>
     </li>`;
@@ -1994,9 +2052,11 @@
       deepProgress(info.finished ? 1 : info.done_stores, info.finished ? 1 : info.total_stores);
       if (liveBtn) liveBtn.disabled = !info.finished;
     } else {
-      deepSetStatus(rows.length
-        ? `${rows.length} producto(s) en el catálogo que el radar ya leyó. Presiona Enter para buscar también en vivo en cada tienda.`
-        : 'Nada en el catálogo leído. Presiona Enter para buscar en vivo en cada tienda.');
+      deepSetStatus(deep.loading ? 'Buscando en el catálogo…'
+        : deep.failed ? 'No se pudo buscar en el catálogo. Intenta de nuevo.'
+          : rows.length
+            ? `${rows.length >= DEEP_LIMIT ? `Los ${rows.length} mejores productos` : `${rows.length} producto(s)`} de lo que el radar ya leyó. Presiona Enter para buscar también en vivo.`
+            : 'Nada en lo que el radar ha leído esta semana. Presiona Enter para buscar en vivo en cada tienda.');
       deepProgress(0, 0);
       if (liveBtn) liveBtn.disabled = false;
     }
@@ -2005,18 +2065,24 @@
   async function deepLoadLocal() {
     const q = deep.query;
     const seq = ++deep.seq;
-    if (q.length < 2) { deep.local = []; deepRender(); return; }
+    deep.local = [];          // lo de la búsqueda anterior no es respuesta para esta
+    deep.failed = false;
+    deep.loading = q.length >= 2;
+    deepRender();
+    if (!deep.loading) return;
+    const params = new URLSearchParams({ q, limit: String(DEEP_LIMIT), sort: deepSort() });
+    if (deepOnlyDiscount()) params.set('only_discounted', 'true');
+    let results = null;
     try {
-      const res = await fetch(`/api/search?${new URLSearchParams({ q, limit: '300' })}`);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      if (seq !== deep.seq) return;   // llegó otra búsqueda mientras tanto
-      deep.local = data.results || [];
-      deep.shown = DEEP_PAGE;
-      deepRender();
-    } catch (e) {
-      if (seq === deep.seq) deepSetStatus('No se pudo buscar en el catálogo.');
-    }
+      const res = await fetch(`/api/search?${params}`);
+      if (res.ok) results = (await res.json()).results || [];
+    } catch { /* sin conexión: se avisa abajo */ }
+    if (seq !== deep.seq) return;   // llegó otra búsqueda mientras tanto
+    deep.loading = false;
+    deep.failed = results === null;
+    deep.local = results || [];
+    deep.shown = DEEP_PAGE;
+    deepRender();
   }
 
   async function deepPoll() {
@@ -2108,7 +2174,10 @@
     const live = $('btn-deep-live');
     if (live) live.addEventListener('click', deepStartLive);
     const only = $('deep-only-discount');
-    if (only) only.addEventListener('change', () => { deep.shown = DEEP_PAGE; deepRender(); });
+    // El servidor elige los mejores según el orden y el filtro, así que hay que volver a pedirlos
+    if (only) only.addEventListener('change', deepLoadLocal);
+    const sort = $('deep-sort');
+    if (sort) sort.addEventListener('change', deepLoadLocal);
     const more = $('btn-deep-more');
     if (more) more.addEventListener('click', () => { deep.shown += DEEP_PAGE; deepRender(); });
     const deepList = $('deep-results');
@@ -2374,7 +2443,7 @@
         state.filters.category = state.filters.category === c ? '' : c;
       } else return;
       applyFilters({ resetPage: true });
-      if (!catChip && (!maxPriceBtn || storeMode())) reloadResults();
+      if (!catChip || !storeMode()) reloadResults();   // con un % elegido, la categoría se filtra en la página
     });
 
     const vfCheck = $('filter-verified');
@@ -2388,6 +2457,7 @@
     $('filter-watchlist').addEventListener('change', (e) => {
       state.filters.watchlistOnly = e.target.checked;
       applyFilters({ resetPage: true });
+      if (!storeMode()) loadMatching();
     });
     $('filter-hide-expired').addEventListener('change', (e) => {
       state.filters.hideExpired = e.target.checked;

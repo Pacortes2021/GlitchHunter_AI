@@ -510,6 +510,8 @@ button { cursor: pointer; }
 .deep-title { margin: 0; font-size: 1rem; }
 .deep-status { margin: 2px 0 0; color: var(--muted); font-size: .85rem; }
 .deep-actions { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+.deep-sort { padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--surface); color: var(--text); font: inherit; font-size: .85rem; }
+.deep-main .tag { margin-top: 5px; max-width: 100%; white-space: normal; border-radius: 12px; }
 .deep-check { margin: 0; font-size: .85rem; }
 .deep-progress { height: 4px; background: var(--surface-2); border-radius: 4px; overflow: hidden; margin-top: 10px; }
 .deep-progress-bar { height: 100%; width: 0; background: var(--accent); transition: width .3s ease; }
