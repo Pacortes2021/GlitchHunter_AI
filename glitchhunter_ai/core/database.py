@@ -102,6 +102,7 @@ def _best_price(data: Dict[str, Any]) -> float:
 # las lecturas anteriores se llevan a precio con tarjeta: si no, todo producto con tarjeta parece haber bajado ese día
 CARD_PRICE_HISTORY_FROM = "2026-12-30 03:59:00"
 REAL_REFERENCE_MIN_DAYS = 3        # historial previo mínimo para decir cuál era el precio habitual
+HISTORY_DEDUP_DAYS = 7             # cada cuánto, como mínimo, se revisa todo el historial al arrancar
 MODEL_INDEX_SECONDS = 900.0        # cada cuánto se rehace el índice de modelos
 MODEL_INDEX_MIN_PRODUCTS = 20000   # con menos productos basta la búsqueda directa
 
@@ -501,7 +502,12 @@ class PriceDatabase:
         # Limpiar cualquier duplicado histórico al inicializar
         try:
             self.cleanup_duplicate_glitches()
-            self.cleanup_duplicate_price_history()
+            # Recorre todo el historial (más de un minuto en el servidor): no se repite en cada arranque
+            cleaned = self.get_state("history_dedup_at")
+            due = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=HISTORY_DEDUP_DAYS)
+            if not cleaned or cleaned < due.strftime("%Y-%m-%d %H:%M:%S"):
+                self.cleanup_duplicate_price_history()
+                self.set_state("history_dedup_at", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
             self.remove_legacy_unstable_products()
         except Exception:
             pass

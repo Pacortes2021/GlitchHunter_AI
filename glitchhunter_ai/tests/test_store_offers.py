@@ -190,3 +190,15 @@ def test_an_unanswered_page_neither_advances_nor_ends_the_lap():
     reader._paris_sweep_cursor["70"] = (0, 9)
     assert reader._big_discount_slice("paris") == [] and laps == []
     assert reader._paris_sweep_cursor["70"] == (0, 9)
+
+
+def test_the_full_history_cleanup_does_not_run_on_every_start(tmp_path, monkeypatch):
+    runs = []
+    monkeypatch.setattr(PriceDatabase, "cleanup_duplicate_price_history", lambda self: runs.append(1) or 0)
+    path = str(tmp_path / "arranque.db")
+    PriceDatabase(path).init_db()      # el servidor la inicializa dos veces en cada arranque
+    again = PriceDatabase(path)
+    assert len(runs) == 1
+    again.set_state("history_dedup_at", (datetime.now(timezone.utc) - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S"))
+    PriceDatabase(path)
+    assert len(runs) == 2
