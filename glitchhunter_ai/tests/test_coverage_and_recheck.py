@@ -76,6 +76,7 @@ def test_paris_sweep_moves_through_pages_and_groups(monkeypatch):
 
     def query(group, hint, page=1, only_1p=False, discount_band=None, **kw):
         calls.append((group, page))
+        reader._paris_answered = True
         return [object()] * next(sizes)
 
     monkeypatch.setattr(reader, "_paris_cnstrc_query", query)

@@ -89,6 +89,21 @@ STORY_MIN_DROP = 10.0       # % bajo su precio habitual para decir que de verdad
 STORY_FLAT_DAYS = 7.0       # desde aquí, un precio que no cambia no es una rebaja
 
 
+LAP_MAX_GAP_HOURS = 12.0   # sin una vuelta completa en este tiempo, el tramo deja de estar cubierto
+
+
+def covered_sweep(store_id: str, discount_pct: float, seller: Any) -> Optional[str]:
+    """
+    Recorrido por descuento que lee completo ese tramo (scrapers/direct_reader.py). Solo Paris: las demás tiendas se leen
+    enteras, con o sin rebaja, y ahí responde el historial. Entre 40% y 60%, solo lo que vende la propia tienda.
+    """
+    if store_id != "paris":
+        return None
+    if discount_pct >= 60.0:
+        return "70" if discount_pct >= 70.0 else "60"
+    return "propio" if discount_pct >= 40.0 and str(seller or "").strip().lower() == "paris" else None
+
+
 def price_story(samples: Iterable[Tuple[Any, Any]], best: float, now: datetime) -> Dict[str, Any]:
     """
     Qué dice nuestro historial de un precio que la tienda anuncia rebajado. `samples` = (precio, fecha) en orden.

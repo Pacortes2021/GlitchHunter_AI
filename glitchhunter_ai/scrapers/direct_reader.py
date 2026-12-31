@@ -505,9 +505,7 @@ PARIS_CNSTRC_CATEGORY_GROUPS: Dict[str, str] = {
     "vestuario": "Outlet",
 }
 
-# Todo el catálogo de Paris por tramo de descuento: 70% o más (~22 páginas) y, una vez de cada tres, 60% a 70%
 PARIS_CNSTRC_ROOT = "ecommerce-root"
-PARIS_DISCOUNT_BANDS = (("70", "inf"), ("60", "70"))
 # Recorridos de todo lo que Paris anuncia con 40% o más: (grupo, tramo, solo lo que vende Paris). El buscador entrega
 # hasta 10.000 productos por consulta y solo filtra por decenas, así que lo de otros vendedores va por departamento.
 # Sin "modaCircular": es ropa usada, una prenda por aviso.
@@ -520,6 +518,9 @@ PARIS_DEPARTMENTS = (
     "dormitorio", "muebles", "decohogar", "jugueteria", "Automotriz", "Ferreteria", "Herramientas", "Construccion",
     "jardinterraza", "Mascotas", "masCategorias", "ctgesc", "Outlet",
 )
+# 70% o más (~22 páginas) y 60% a 70% (~75), de cualquier vendedor: se dan la vuelta en cerca de una hora
+PARIS_TOP_SWEEP = ((PARIS_CNSTRC_ROOT, ("70", "inf"), False),)
+PARIS_HIGH_SWEEP = ((PARIS_CNSTRC_ROOT, ("60", "70"), False),)
 PARIS_MARKET_SWEEP = tuple((g, band, False) for band in (("50", "60"), ("40", "50")) for g in PARIS_DEPARTMENTS)
 
 PARIS_IDS_PER_QUERY = 100
@@ -1704,7 +1705,9 @@ class DirectStoreReader:
         self._cheapest_cursor: Dict[str, int] = {}
         self._top_cursor: Dict[str, tuple] = {}
         self._big_discount_cursor: Dict[str, tuple] = {}
-        self._paris_band_page: Dict[tuple, int] = {}
+        self._paris_answered = False    # la última consulta de listados respondió (aunque viniera vacía)
+        # Avisa cada vuelta completa a un tramo de descuento: lo que aparezca después estrenó esa rebaja
+        self.lap_listener: Optional[Callable[[str, str], None]] = None
         self._paris_sweep_cursor: Dict[str, tuple] = {}
         self._own_discount_cursor: Dict[str, tuple] = {}
         self._section_cursor: Dict[str, tuple] = {}
@@ -2356,6 +2359,7 @@ class DirectStoreReader:
         except Exception as exc:
             logger.debug("Respuesta no JSON en Constructor.io de Paris (%s): %s", group_id, exc)
             return []
+        self._paris_answered = True
         if items:
             self.backoff.record_success("paris")
         return items
@@ -2447,25 +2451,22 @@ class DirectStoreReader:
             return self._next_section_page(store_id, BIG_DISCOUNT_SECTIONS[store_id], self._big_discount_cursor)
         if store_id != "paris" or not self._use_paris_cnstrc():
             return []
-        turn = self._big_discount_cursor.get("paris", (0,))[0]
-        self._big_discount_cursor["paris"] = (turn + 1,)
-        band = PARIS_DISCOUNT_BANDS[1 if turn % 3 == 2 else 0]
-        page = self._paris_band_page.get(band, 1)
-        items = self._paris_cnstrc_query(PARIS_CNSTRC_ROOT, OTHER_CATEGORY, page=page, discount_band=band)
-        self._paris_band_page[band] = page + 1 if items else 1
-        return items
+        return self._paris_sweep_page("70", PARIS_TOP_SWEEP)
 
     def _paris_sweep_page(self, name: str, steps: tuple) -> List[ProductItem]:
         """Siguiente página de un recorrido de Paris (pasos: grupo, tramo de descuento, solo lo que vende Paris)."""
         idx, page = self._paris_sweep_cursor.get(name, (0, 1))
         group, band, only_1p = steps[idx % len(steps)]
+        self._paris_answered = False
         items = self._paris_cnstrc_query(group, OTHER_CATEGORY, page=page, only_1p=only_1p, discount_band=band)
-        if not items and self.backoff.is_paused("paris"):
+        if not items and not self._paris_answered:
             return []   # sigue en la misma página cuando la tienda vuelva a responder
         if len(items) >= PARIS_FULL_PAGE and page < PARIS_CNSTRC_MAX_PAGES:
             self._paris_sweep_cursor[name] = (idx, page + 1)
-        else:
-            self._paris_sweep_cursor[name] = ((idx + 1) % len(steps), 1)
+            return items
+        self._paris_sweep_cursor[name] = ((idx + 1) % len(steps), 1)
+        if idx + 1 >= len(steps) and self.lap_listener is not None:
+            self.lap_listener("paris", name)
         return items
 
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
@@ -2494,7 +2495,8 @@ class DirectStoreReader:
                 big_turn = store_id == "paris" and self._use_paris_cnstrc() and turn % 2 == 1
                 extra = self._big_discount_slice(store_id) if big_turn else self._cheapest_first_slice(store_id)
                 if store_id == "paris" and self._use_paris_cnstrc():
-                    # Su servicio de listados es liviano: además, lo propio de 40% o más y lo de otros vendedores
+                    # Su servicio de listados es liviano: además, 60% a 70%, lo propio de 40% o más y lo de otros
+                    extra = extra + self._paris_sweep_page("60", PARIS_HIGH_SWEEP)
                     extra = extra + self._paris_sweep_page("propio", PARIS_OWN_SWEEP)
                     for _ in range(PARIS_MARKET_PAGES_PER_TURN):
                         extra = extra + self._paris_sweep_page("vendedores", PARIS_MARKET_SWEEP)

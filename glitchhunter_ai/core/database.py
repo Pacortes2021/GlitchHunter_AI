@@ -66,6 +66,8 @@ except ImportError:
         )
 
 from glitchhunter_ai.core.backing import (
+    LAP_MAX_GAP_HOURS,
+    covered_sweep,
     STORY_WINDOW_DAYS, history_start, is_backed, last_sustained_high, parse_utc, price_story, usual_price,
 )
 
@@ -1815,6 +1817,32 @@ class PriceDatabase:
             conn.commit()
         return len(product_ids)
 
+    def note_lap(self, store_id: str, sweep: str, now: Optional[datetime] = None) -> None:
+        """
+        Registra una vuelta completa a un recorrido por descuento. Desde la segunda seguida, el tramo está "cubierto": un
+        producto que aparezca después no tenía esa rebaja. Tras LAP_MAX_GAP_HOURS sin vueltas se empieza de nuevo.
+        """
+        now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+        stamp = now.strftime("%Y-%m-%d %H:%M:%S")
+        previous = self.get_state(f"lap:{store_id}:{sweep}")
+        lap = json.loads(previous) if previous else {}
+        if not lap or now - datetime.strptime(lap["last"], "%Y-%m-%d %H:%M:%S") > timedelta(hours=LAP_MAX_GAP_HOURS):
+            lap = {"since": None}
+        elif not lap["since"]:
+            lap["since"] = stamp
+        lap["last"] = stamp
+        self.set_state(f"lap:{store_id}:{sweep}", json.dumps(lap))
+
+    @staticmethod
+    def _covered_since(conn: sqlite3.Connection) -> Dict[Tuple[str, str], str]:
+        """Desde cuándo está cubierto cada recorrido: {(tienda, recorrido): fecha}."""
+        covered = {}
+        for key, value in conn.execute("SELECT key, value FROM radar_state WHERE key LIKE 'lap:%';"):
+            since = json.loads(value).get("since")
+            if since:
+                covered[tuple(key.split(":", 2)[1:])] = since
+        return covered
+
     def last_read_by_store(self) -> Dict[str, str]:
         """Fecha (UTC) de la última lectura guardada de cada tienda."""
         with self.get_connection() as conn:
@@ -1994,6 +2022,7 @@ class PriceDatabase:
                 FROM offers ORDER BY is_backed DESC, place, discount_pct DESC LIMIT ?;
             """, params + [int(limit)]).fetchall()]
             start = (now - timedelta(days=STORY_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+            covered = self._covered_since(conn)
             for row in rows:
                 history = conn.execute(
                     "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? AND price > 0 "
@@ -2001,6 +2030,10 @@ class PriceDatabase:
                 ).fetchall()
                 samples = self._comparable_prices(conn, row["product_id"], history)
                 row["story"] = price_story(samples, float(row["best_price"]), now)
+                sweep = covered_sweep(row["store_id"], float(row["discount_pct"]), row["seller"])
+                since = covered.get((row["store_id"], sweep)) if sweep else None
+                if row["story"]["kind"] == "new" and since and history and str(history[0][1])[:19] > since:
+                    row["story"]["kind"] = "fresh"
         return {"offers": rows, "by_store": by_store}
 
     def outdated_ids(self, products: Sequence[ProductItem]) -> set:

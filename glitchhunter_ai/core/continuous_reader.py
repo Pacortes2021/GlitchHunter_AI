@@ -92,6 +92,8 @@ class ContinuousReader:
         if self._recheck_stores and (recheck_provider or hasattr(pipeline, "next_rechecks")):
             self.scheduler.add(RECHECK_KEY, RECHECK_LANE, RECHECK_SECONDS)
         self.pool = ThreadPoolExecutor(max_workers=max(2, workers), thread_name_prefix="lector")
+        if hasattr(pipeline, "note_lap"):
+            self.reader.lap_listener = pipeline.note_lap
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._stats_lock = threading.Lock()

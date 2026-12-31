@@ -442,8 +442,9 @@
       normal,
       real,
       offer,
-      // Orden con un % elegido: bajó de verdad, sin confirmar (antes lo que vende la propia tienda) y mismo precio de siempre
-      trust: offer ? { real: 0, new: offer.seller ? 2 : 1, flat: 3 }[offer.story] : post.backing ? 0 : 1,
+      // Orden con un % elegido: bajó de verdad, apareció recién, sin confirmar (antes lo que vende la propia tienda) y
+      // mismo precio de siempre
+      trust: offer ? { real: 0, fresh: 1, new: offer.seller ? 3 : 2, flat: 4 }[offer.story] : post.backing ? 0 : 2,
       realDrop: offer && offer.story === 'real' ? toNum(offer.drop_pct) : 0,
       hasCardPrice,
       createdAt: post.created_at || post.received_at,
@@ -483,6 +484,9 @@
       return usual > 0 && toNum(offer.days) < 7
         ? `<span class="tag tag-watch" title="Precio que vimos antes">⚠️ Casi no bajó: costaba ${escapeHtml(formatCLP(usual))}</span>`
         : `<span class="tag tag-watch" title="El precio anterior que muestra la tienda no lo hemos visto en este tiempo">⚠️ Lleva ${span} a este precio</span>`;
+    }
+    if (offer.story === 'fresh') {
+      return `<span class="tag tag-deal" title="Revisamos todas las rebajas de este tramo y antes no estaba. No conocemos su precio anterior.">🆕 Rebaja nueva: apareció ${escapeHtml(formatRelative(offer.since))}</span>`;
     }
     return `<span class="tag tag-neutral" title="Lo leemos hace ${span}: falta historial para saber si bajó de verdad">Lo vemos hace poco: sin confirmar</span>`;
   }
@@ -970,7 +974,8 @@
     const f = state.filters;
     const matched = currentEntries().filter(matches);
     const real = matched.filter(e => e.derived.trust === 0).length;
-    const flat = matched.filter(e => e.derived.trust === 3).length;
+    const fresh = matched.filter(e => e.derived.trust === 1).length;
+    const flat = matched.filter(e => e.derived.trust === 4).length;
     const total = Object.entries(state.storeTotals)
       .reduce((n, [id, c]) => n + (!f.stores.length || f.stores.includes(id) ? toNum(c) : 0), 0);
     const partial = total > state.storeOffers.size && state.storeOffers.size > 0;   // se cargan hasta 1.000
@@ -980,6 +985,7 @@
       const parts = state.storeLoading && !state.storeOffers.size ? ['Buscando en las tiendas…'] : [
         `${num(matched.length)}${partial ? ` de ${num(total)}` : ''} ${matched.length === 1 ? 'rebaja' : 'rebajas'} de ${f.minDiscount}% o más`,
         `${num(real)} ${real === 1 ? 'bajó' : 'bajaron'} de verdad`,
+        ...(fresh ? [`${num(fresh)} recién ${fresh === 1 ? 'aparecida' : 'aparecidas'}`] : []),
         `${num(flat)} ${flat === 1 ? 'lleva' : 'llevan'} días al mismo precio`
       ];
       if (partial && !f.stores.length) parts.push('elige una tienda para ver el resto');
