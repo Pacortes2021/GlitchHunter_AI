@@ -21,6 +21,7 @@ from glitchhunter_ai.scrapers.direct_reader import (
     CATALOG_STORES,
     DIRECT_STORES,
     HOT_LANE_STORES,
+    NO_PRODUCT_PAGE_STORES,
     SHOPIFY_STORES,
     STORE_NAMES,
 )
@@ -89,7 +90,8 @@ class ContinuousReader:
         # Ofertas por releer: las propias o, en el recolector, las que pide el servidor (recheck_provider)
         self._recheck_provider = recheck_provider
         self._recheck_stores = [
-            s for s in dict.fromkeys(enabled + [s for s in hot_stores if s == "paris"]) if s not in SHOPIFY_STORES]
+            s for s in dict.fromkeys(enabled + [s for s in hot_stores if s == "paris"]) if s not in SHOPIFY_STORES
+            and s not in NO_PRODUCT_PAGE_STORES]
         if self._recheck_stores and (recheck_provider or hasattr(pipeline, "next_rechecks")):
             self.scheduler.add(RECHECK_KEY, RECHECK_LANE, RECHECK_SECONDS)
         self.pool = ThreadPoolExecutor(max_workers=max(2, workers), thread_name_prefix="lector")
