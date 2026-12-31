@@ -62,7 +62,7 @@ from glitchhunter_ai.config import (
 )
 from glitchhunter_ai.core.backing import parse_utc
 from glitchhunter_ai.core.cart_sniper import generate_direct_add_to_cart_url
-from glitchhunter_ai.core.categories import GENERIC_CATEGORIES, classify_category
+from glitchhunter_ai.core.shelves import shelf_category
 from glitchhunter_ai.core.database import PriceDatabase
 from glitchhunter_ai.core.models import (
     GlitchAlert,
@@ -597,7 +597,7 @@ def format_glitch_record(
             "title": title,
             "brand": row.get("brand"),
             "seller": row.get("seller"),
-            "category": row.get("category") or "General",
+            "category": shelf_category(title, store_id),
             "current_price": current_price,
             "normal_price": normal_price,
             "card_price": float(row["card_price"]) if row.get("card_price") is not None and float(row["card_price"]) > 0 else None,
@@ -688,7 +688,7 @@ def format_commercial_deal_record(
             "title": title,
             "brand": row.get("brand"),
             "seller": row.get("seller"),
-            "category": row.get("category") or "General",
+            "category": shelf_category(title, store_id),
             "current_price": current_price,
             "normal_price": normal_price,
             "card_price": float(row["card_price"]) if row.get("card_price") is not None else None,
@@ -816,18 +816,8 @@ def format_feed_post(
         if cart_u and re.search(r"paris\.cl/cart-add\?pid=\d{1,5}(?:&|$)", cart_u, re.IGNORECASE):
             target["add_to_cart_url"] = ""
 
-    # Publicaciones con rótulo genérico o cruzado ("vestuario" en autos/platos, "monitor" en bici spinning)
-    title_str = str(product.get("title") or "")
-    raw_cat = str(product.get("category") or "").strip().lower()
-    if raw_cat in GENERIC_CATEGORIES:
-        product["category"] = classify_category(title_str)
-    elif raw_cat in ("vestuario", "moda"):
-        reclassified = classify_category(title_str)
-        product["category"] = reclassified if reclassified != "otros" else "ropa_calzado"
-    elif raw_cat in ("monitores", "componentes", "gaming"):
-        reclassified = classify_category(title_str)
-        if reclassified in ("deportes", "hogar", "ropa_calzado", "gaming"):
-            product["category"] = reclassified
+    # El mismo rubro con que la base filtra: los rótulos de cada tienda son genéricos o se cruzan
+    product["category"] = shelf_category(str(product.get("title") or ""), str(post["store_id"]))
 
     card["feed_id"] = post["id"]
     card["feed_kind"] = post["kind"]

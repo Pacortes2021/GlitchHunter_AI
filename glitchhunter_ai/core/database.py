@@ -70,6 +70,7 @@ from glitchhunter_ai.core.backing import (
     covered_sweep,
     STORY_WINDOW_DAYS, history_start, is_backed, last_sustained_high, parse_utc, price_story, usual_price,
 )
+from glitchhunter_ai.core.shelves import SHELF_VERSION, shelf_category
 from glitchhunter_ai.core.search import Term, fts_expression, normalize as _search_norm, parse_query, relevance, tokens, watch_text, watches
 
 logger = logging.getLogger("glitchhunter.database")
@@ -420,6 +421,7 @@ class PriceDatabase:
                 ("backing", "TEXT"),
                 ("backing_price", "REAL"),
                 ("backing_count", "INTEGER"),   # días de historial o cantidad de tiendas
+                ("shelf", "TEXT"),   # rubro con que la página la muestra y filtra (core/shelves.py)
             ):
                 if col not in feed_cols:
                     cursor.execute(f"ALTER TABLE offer_feed ADD COLUMN {col} {ddl};")
@@ -498,6 +500,7 @@ class PriceDatabase:
                 """)
 
         self._prepare_search_index()
+        self._refresh_shelves()
 
         # Limpiar cualquier duplicado histórico al inicializar
         try:
@@ -1563,10 +1566,11 @@ class PriceDatabase:
             received_at = datetime.now(timezone.utc).isoformat()
             cursor.execute("""
                 INSERT INTO offer_feed (kind, product_id, store_id, best_price, discount_pct, received_at, payload, url_key, title_key,
-                                        backing, backing_price, backing_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
+                                        shelf, backing, backing_price, backing_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (kind, product_id, store_id, float(best_price), float(discount_pct), received_at,
-                  json.dumps(payload, ensure_ascii=False, default=str), url_key, title_key, *backing))
+                  json.dumps(payload, ensure_ascii=False, default=str), url_key, title_key,
+                  shelf_category(raw_title, store_id), *backing))
             conn.commit()
             return int(cursor.lastrowid)
 
@@ -1668,10 +1672,20 @@ class PriceDatabase:
         self._save_backing(results)
         return len(results)
 
-    # La categoría de una publicación, como la muestra la página ("general" es "otros")
-    _FEED_CATEGORY_SQL = (
-        "REPLACE(LOWER(COALESCE(json_extract(payload, '$.category'), json_extract(payload, '$.product.category'), '')), "
-        "'general', 'otros')")
+    def _refresh_shelves(self) -> None:
+        """Clasifica las publicaciones guardadas: todas si cambiaron las reglas de core/shelves.py, o las que falten."""
+        current = self.get_state("shelf_version") == str(SHELF_VERSION)
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, store_id, COALESCE(json_extract(payload, '$.title'), json_extract(payload, '$.product.title'), '') "
+                f"FROM offer_feed {'WHERE shelf IS NULL' if current else ''};").fetchall()
+            if rows:
+                shelves = [(shelf_category(title, store), i) for i, store, title in rows]
+                self._begin_write(conn)
+                conn.executemany("UPDATE offer_feed SET shelf = ? WHERE id = ?;", shelves)
+                conn.commit()
+        if not current:
+            self.set_state("shelf_version", str(SHELF_VERSION))
 
     def get_feed(
         self,
@@ -1717,7 +1731,7 @@ class PriceDatabase:
             where.append("best_price <= ?")
             params.append(float(max_price))
         if category:
-            where.append(f"{self._FEED_CATEGORY_SQL} = ?")
+            where.append("shelf = ?")
             params.append(category.lower())
         base_sql = """
             SELECT id, kind, product_id, store_id, best_price, discount_pct, received_at, payload,
@@ -1790,7 +1804,7 @@ class PriceDatabase:
         categories: Dict[str, int] = {}
         with self.get_connection() as conn:
             for store, category, n in conn.execute(
-                f"SELECT store_id, {self._FEED_CATEGORY_SQL}, COUNT(DISTINCT product_id) FROM offer_feed "
+                "SELECT store_id, shelf, COUNT(DISTINCT product_id) FROM offer_feed "
                 f"WHERE {' AND '.join(where)} GROUP BY 1, 2;", params,
             ):
                 stores[store] = stores.get(store, 0) + n

@@ -177,22 +177,22 @@ def test_watch_pattern_is_plain_enough_for_the_page():
 
 
 # ---------------------------------------------------------------- portada
-def _publish(db, store, n, category="otros", start=0, price=5000, discount=40.0):
+def _publish(db, store, n, name="Producto", start=0, price=5000, discount=40.0):
     for i in range(start, start + n):
         pid = f"{store}-{i}"
         db.publish_feed_offer(
             kind="deal", product_id=pid, store_id=store, best_price=price, discount_pct=discount,
-            payload={"product_id": pid, "store_id": store, "title": f"Producto {store} {i}", "category": category,
+            payload={"product_id": pid, "store_id": store, "title": f"{name} {store} {i}", "category": "otros",
                      "current_price": price, "normal_price": price * 2})
 
 
 def test_balanced_feed_shows_every_store(db, monkeypatch):
     import glitchhunter_ai.web.server as server
     monkeypatch.setattr(server, "db", db)
-    _publish(db, "falabella", 3, category="televisores", price=300000)
+    _publish(db, "falabella", 3, name="Televisor", price=300000)
     _publish(db, "paris", 1, discount=90.0)
     _publish(db, "paris", 4, start=1)
-    _publish(db, "weplay", 40, category="General")
+    _publish(db, "weplay", 40)
     client = TestClient(server.app)
 
     def stores(**params):
@@ -206,11 +206,11 @@ def test_balanced_feed_shows_every_store(db, monkeypatch):
     assert "paris-0" in ids                                    # la de mayor descuento, aunque no sea la más nueva
     assert set(stores(balanced=True, max_price=10000)[0]) == {"paris", "weplay"}
     assert set(stores(category="televisores")[0]) == {"falabella"}
-    assert set(stores(category="otros", limit=100)[0]) == {"paris", "weplay"}
+    assert set(stores(category="juguetes", limit=100)[0]) == {"weplay"}   # lo dice la tienda: el título no
 
     assert client.get("/api/feed/counts").json() == {
-        "stores": {"falabella": 3, "paris": 5, "weplay": 40}, "categories": {"televisores": 3, "otros": 45}}
-    db.add_watchlist_keyword("producto falabella 1")
+        "stores": {"falabella": 3, "paris": 5, "weplay": 40}, "categories": {"televisores": 3, "juguetes": 40, "otros": 5}}
+    db.add_watchlist_keyword("televisor falabella 1")
     assert stores(watchlist=True)[1] == ["falabella-1"]
 
 
