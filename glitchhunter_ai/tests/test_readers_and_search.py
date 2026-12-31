@@ -341,6 +341,24 @@ def test_store_split_between_radars(monkeypatch):
     assert set(live.stores) <= blocked and "ripley" in live.stores
 
 
+def test_hot_only_store_reads_offers_but_nothing_else(monkeypatch):
+    """Con RADAR_HOT_ONLY_STORES el servidor lee las ofertas de Paris, sin buscador, recorrido ni fichas."""
+    from glitchhunter_ai import config
+    from glitchhunter_ai.core.continuous_reader import ContinuousReader
+
+    monkeypatch.setattr(config, "RADAR_ONLY_STORES", set())
+    monkeypatch.setattr(config, "RADAR_SKIP_STORES", {"paris", "ripley"})
+    monkeypatch.setattr(config, "RADAR_HOT_ONLY_STORES", {"paris"})
+    pipeline = MagicMock()
+    pipeline.direct_reader = DirectStoreReader(client=MagicMock())
+    server = ContinuousReader(pipeline, workers=2, hot_interval=60, deep_interval=180, deep_min=60, deep_max=900)
+    server.pool.shutdown(wait=False)
+    assert [lane for (s, lane) in server.scheduler.lanes if s == "paris"] == ["hot"]
+    assert not [lane for (s, lane) in server.scheduler.lanes if s == "ripley"]
+    assert "paris" not in LiveSearch(pipeline, workers=2).stores
+    assert not config.store_enabled("paris")   # la confirmación por ficha también queda fuera
+
+
 def test_shopify_rotation_with_no_enabled_shops_does_nothing():
     reader = DirectStoreReader(client=MagicMock())
     reader.shopify_stores = []

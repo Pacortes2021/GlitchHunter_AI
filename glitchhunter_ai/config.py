@@ -144,6 +144,9 @@ DIRECT_PUBLISH_EVERY_SECONDS = int(os.getenv("DIRECT_PUBLISH_EVERY_SECONDS", "20
 # "shopify" en cualquiera de las dos listas equivale a todas las tiendas Shopify.
 RADAR_ONLY_STORES = {s.strip().lower() for s in os.getenv("RADAR_ONLY_STORES", "").split(",") if s.strip()}
 RADAR_SKIP_STORES = {s.strip().lower() for s in os.getenv("RADAR_SKIP_STORES", "").split(",") if s.strip()}
+# De las que salta, cuáles lee igual pero solo en el carril rápido de ofertas (sin buscador, catálogo ni
+# fichas). Paris rechaza al servidor en su sitio, pero su servicio de listados sí le responde.
+RADAR_HOT_ONLY_STORES = {s.strip().lower() for s in os.getenv("RADAR_HOT_ONLY_STORES", "").split(",") if s.strip()}
 
 
 def store_enabled(store_id: str) -> bool:
@@ -161,6 +164,11 @@ def store_enabled(store_id: str) -> bool:
     if RADAR_ONLY_STORES and not listed(RADAR_ONLY_STORES):
         return False
     return not listed(RADAR_SKIP_STORES)
+
+
+def hot_lane_enabled(store_id: str) -> bool:
+    """True si este radar debe leer las ofertas de la tienda, aunque salte el resto de sus lecturas."""
+    return store_enabled(store_id) or (store_id or "").lower() in RADAR_HOT_ONLY_STORES
 
 
 # Unir paneles: este radar envía cada lectura a otro (su POST /api/ingest), que la procesa y publica.

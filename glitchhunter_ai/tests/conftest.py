@@ -15,6 +15,7 @@ os.environ["GLITCHHUNTER_SKIP_DOTENV"] = "1"
 for _env_key in (
     "RADAR_ONLY_STORES",
     "RADAR_SKIP_STORES",
+    "RADAR_HOT_ONLY_STORES",
     "DEAL_GLITCH_ONLY_STORES",
     "EVENT_MODE",
     "EVENT_WINDOWS",
