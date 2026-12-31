@@ -470,6 +470,8 @@ button { cursor: pointer; }
 .dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 12px; margin: 0; font-size: 14px; }
 .dl dt { color: var(--muted); }
 .dl dd { margin: 0; font-weight: 500; }
+.unread-stores { margin-bottom: 10px; padding: 10px 12px; border-radius: 10px; background: var(--warn-soft); color: var(--warn-ink); font-size: 14px; }
+.unread-stores p { margin: 4px 0 0; color: inherit; }
 .health-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 6px; }
 .health-item { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; border: 1px solid var(--border); border-radius: 10px; font-size: 14px; }
 .health-item small { color: var(--muted); font-size: 12px; display: block; }

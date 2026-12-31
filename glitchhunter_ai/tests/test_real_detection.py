@@ -163,7 +163,7 @@ def test_plain_url_stores_never_send_query_parameters():
         reader._get_html = lambda _s, url, **_k: urls.append(url)   # None: sin respuesta
         reader.fetch_hot(store)
         reader.fetch_deep(store)
-        assert len(urls) == 2 and not any("?" in u for u in urls)
+        assert len(urls) == 3 and not any("?" in u for u in urls)
         assert urls[0] == MAGENTO_STORES[store][1] + MAGENTO_STORES[store][3][0]
 
 

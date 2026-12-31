@@ -284,6 +284,10 @@ class PriceDatabase:
             except Exception:
                 pass
             try:
+                cursor.execute("ALTER TABLE products ADD COLUMN list_price REAL;")
+            except Exception:
+                pass
+            try:
                 cursor.execute("ALTER TABLE products ADD COLUMN in_stock INTEGER DEFAULT 1;")
             except Exception:
                 pass
@@ -555,6 +559,7 @@ class PriceDatabase:
         current_price = float(data["current_price"])
         normal_price = float(data["normal_price"]) if data.get("normal_price") is not None else None
         card_price = float(data["card_price"]) if data.get("card_price") is not None else None
+        list_price = float(data["list_price"]) if data.get("list_price") is not None else None
         in_stock = 1 if bool(data.get("in_stock", True)) else 0
         last_updated = data["last_updated"]
         brand = str(data["brand"]).strip() if data.get("brand") else None
@@ -568,8 +573,8 @@ class PriceDatabase:
                 INSERT INTO products (
                     id, store_id, title, category, url, image_url,
                     current_price, normal_price, card_price, in_stock, last_updated,
-                    brand, seller
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    brand, seller, list_price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     store_id = excluded.store_id,
                     title = excluded.title,
@@ -582,11 +587,12 @@ class PriceDatabase:
                     in_stock = excluded.in_stock,
                     last_updated = excluded.last_updated,
                     brand = COALESCE(excluded.brand, products.brand),
-                    seller = COALESCE(excluded.seller, products.seller);
+                    seller = COALESCE(excluded.seller, products.seller),
+                    list_price = excluded.list_price;
             """, (
                 prod_id, store_id, title, category, url, image_url,
                 current_price, normal_price, card_price, in_stock, last_updated,
-                brand, seller
+                brand, seller, list_price
             ))
 
             # Registrar en price_history:
@@ -651,6 +657,7 @@ class PriceDatabase:
                 "current_price": float(data["current_price"]),
                 "normal_price": float(data["normal_price"]) if data.get("normal_price") is not None else None,
                 "card_price": float(data["card_price"]) if data.get("card_price") is not None else None,
+                "list_price": float(data["list_price"]) if data.get("list_price") is not None else None,
                 "in_stock": 1 if bool(data.get("in_stock", True)) else 0,
                 "last_updated": data["last_updated"],
                 "brand": str(data["brand"]).strip() if data.get("brand") else None,
@@ -662,7 +669,7 @@ class PriceDatabase:
             (
                 d["id"], d["store_id"], d["title"], d["category"], d["url"], d["image_url"],
                 d["current_price"], d["normal_price"], d["card_price"], d["in_stock"], d["last_updated"],
-                d["brand"], d["seller"],
+                d["brand"], d["seller"], d["list_price"],
             )
             for d in items
         ]
@@ -673,8 +680,8 @@ class PriceDatabase:
                 INSERT INTO products (
                     id, store_id, title, category, url, image_url,
                     current_price, normal_price, card_price, in_stock, last_updated,
-                    brand, seller
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    brand, seller, list_price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     store_id = excluded.store_id,
                     title = excluded.title,
@@ -687,7 +694,8 @@ class PriceDatabase:
                     in_stock = excluded.in_stock,
                     last_updated = excluded.last_updated,
                     brand = COALESCE(excluded.brand, products.brand),
-                    seller = COALESCE(excluded.seller, products.seller);
+                    seller = COALESCE(excluded.seller, products.seller),
+                    list_price = excluded.list_price;
             """, prod_rows)
 
             last_by_id: Dict[str, tuple] = {}
@@ -1778,6 +1786,41 @@ class PriceDatabase:
             conn.commit()
         return changed
 
+    def offers_to_recheck(
+        self, stores: Sequence[str], unseen_hours: float = 16.0, recover_days: float = 4.0, limit: int = 1000,
+    ) -> List[Dict[str, Any]]:
+        """
+        Publicaciones de esas tiendas que hay que releer en su ficha: las vigentes que ninguna lectura ha visto en
+        `unseen_hours` (vencerían a las 24 h) y las que vencieron por eso mismo hace poco. Las vigentes van primero.
+        """
+        stores = [str(s).lower() for s in stores]
+        if not stores:
+            return []
+        now = datetime.now(timezone.utc)
+        unseen = (now - timedelta(hours=unseen_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        oldest = (now - timedelta(days=recover_days)).strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            return [dict(r) for r in conn.execute(f"""
+                SELECT f.product_id, f.store_id, p.url, MAX(f.status = 'active') AS is_active
+                FROM offer_feed f JOIN products p ON p.id = f.product_id
+                WHERE f.store_id IN ({','.join('?' for _ in stores)}) AND p.last_updated < ? AND p.url > ''
+                  AND (f.status = 'active' OR (f.expired_reason = 'not_seen' AND p.last_updated >= ?))
+                GROUP BY f.product_id ORDER BY is_active DESC, MAX(f.id) DESC LIMIT ?;
+            """, [*stores, unseen, oldest, int(limit)])]
+
+    def mark_out_of_stock(self, product_ids: Sequence[str]) -> int:
+        """Productos que la tienda confirmó sin stock (dejaron de estar entre los disponibles)."""
+        with self.get_connection() as conn:
+            conn.executemany("UPDATE products SET in_stock = 0 WHERE id = ?;", [(i,) for i in product_ids])
+            conn.commit()
+        return len(product_ids)
+
+    def last_read_by_store(self) -> Dict[str, str]:
+        """Fecha (UTC) de la última lectura guardada de cada tienda."""
+        with self.get_connection() as conn:
+            return {r[0]: r[1] for r in conn.execute(
+                "SELECT store_id, MAX(last_updated) FROM products GROUP BY store_id;") if r[1]}
+
     def get_feed_status_changes(self, since: Optional[str] = None) -> List[Dict[str, Any]]:
         """Publicaciones cuyo estado cambió después de `since` (ISO). Sin `since`, las expiradas."""
         with self.get_connection() as conn:
@@ -1910,6 +1953,8 @@ class PriceDatabase:
                 results.append(item)
             return results
 
+    # El precio "antes" que muestra la tienda, también donde no sirve de referencia porque lo infla en todo el catálogo
+    _ANNOUNCED_SQL = "MAX(p.normal_price, COALESCE(p.list_price, 0))"
     _BEST_SQL = "(CASE WHEN p.card_price > 0 AND p.card_price < p.current_price THEN p.card_price ELSE p.current_price END)"
 
     def get_store_offers(
@@ -1923,7 +1968,7 @@ class PriceDatabase:
         `by_store` cuenta todo lo que hay en cada tienda, sin el límite ni el filtro de tiendas.
         """
         now = datetime.now(timezone.utc).replace(tzinfo=None)
-        off = f"((p.normal_price - {self._BEST_SQL}) * 100.0 / p.normal_price)"
+        off = f"(({self._ANNOUNCED_SQL} - {self._BEST_SQL}) * 100.0 / {self._ANNOUNCED_SQL})"
         where = ["p.last_updated >= ?", "p.normal_price > 0", "p.current_price > 0",
                  "(p.in_stock IS NULL OR p.in_stock = 1)", f"ROUND({off}) >= ?"]   # redondeado, como lo muestran las tiendas: 79,5% es -80%
         params: List[Any] = [(now - timedelta(hours=max_age_hours)).strftime("%Y-%m-%d %H:%M:%S"), float(min_discount)]
@@ -1940,7 +1985,7 @@ class PriceDatabase:
                 WITH backed AS (SELECT DISTINCT product_id FROM offer_feed WHERE backing > '' AND status = 'active'),
                 offers AS (
                     SELECT p.rowid AS row_id, p.id AS product_id, p.store_id, p.title, p.brand, p.seller, p.category,
-                           p.url, p.image_url, p.current_price, p.card_price, p.normal_price,
+                           p.url, p.image_url, p.current_price, p.card_price, {self._ANNOUNCED_SQL} AS normal_price,
                            p.last_updated AS timestamp, {self._BEST_SQL} AS best_price, {off} AS discount_pct,
                            p.id IN (SELECT product_id FROM backed) AS is_backed
                     FROM products p WHERE {' AND '.join(where)}

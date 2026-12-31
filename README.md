@@ -137,7 +137,16 @@ Falabella, Ripley, Paris y Líder se cubren a través de agregadores (SoloTodo /
 | Escaneo directo prioritario | `DIRECT_SCAN_ENABLED=true`, `DIRECT_SCAN_INTERVAL_SECONDS=180` | Busca tu watchlist en Falabella y Ripley cada 3 minutos con precios en vivo. |
 | Categorías directas (opcional) | `DIRECT_SCAN_CATEGORIES=smartphones,notebooks,televisores,consolas` | Agrega categorías al escaneo directo. Cada página pesa ~1-2,5 MB: usa pocas. |
 
-Si una tienda responde 403/429, muestra una verificación anti-bot o deja de entregar datos, la lectura directa de esa tienda **se pausa automáticamente** (10 min, 20, 40… hasta 2 h) en vez de insistir; mientras tanto se usa el dato del agregador. Paris y Líder siguen solo con agregadores (Paris no publica precio normal en su página y Líder exige verificación anti-bot).
+Si una tienda responde 403/429, muestra una verificación anti-bot o deja de entregar datos, la lectura directa de esa tienda **se pausa automáticamente** (10 min, 20, 40… hasta 2 h) en vez de insistir; mientras tanto se usa el dato del agregador. El panel **Estado** lista las tiendas que llevan más de un día sin ninguna lectura.
+
+Qué se recorre de cada tienda:
+* **Paris:** todo lo que anuncia con 40% o más, de la tienda y de sus vendedores.
+* **Falabella:** 70% o más de cualquier vendedor, y 50% o más de la tienda y las marcas oficiales (siempre dos peticiones por minuto: con más, bloquea).
+* **ABC y Hites:** todos sus departamentos. En ABC el precio "normal" no sirve de referencia, pero se guarda para poder filtrar por lo que anuncia.
+* **Tiendas VTEX:** el catálogo completo; las de más de 2.500 productos, por tramos de precio.
+* **Tiendas cuyo robots.txt no permite parámetros:** la primera página de cada sección de su menú.
+
+Una oferta publicada que ninguna lectura ha visto en 16 horas se **vuelve a leer en su ficha** antes de darla por vencida.
 
 ---
 

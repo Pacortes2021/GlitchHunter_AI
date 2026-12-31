@@ -195,7 +195,7 @@ MAGENTO_STORES: Dict[str, tuple] = {
     "kliper": ("Kliper", "https://www.kliper.cl", "otros", ('/ofertas', '/hombre', '/mujer')),
 }
 # Tiendas cuyo robots.txt prohíbe las direcciones con parámetros ("Disallow: /*?"):
-# se lee solo la primera página de cada sección, sin parámetros, que sí está permitida.
+# se lee solo la primera página de cada sección de su menú, sin parámetros, que sí está permitida.
 MAGENTO_PLAIN_URL_STORES = {
     "potros", "mcgregor", "kotting", "kannu", "jayson", "sparta", "flex", "headchile", "ash", "calubags",
     "magriffe", "rapsodia", "todomoda",
@@ -234,6 +234,9 @@ VTEX_INFLATED_LIST_PRICE = {"casaroyal", "ilgioco", "jansport", "chilemat", "fer
 VTEX_PAGE_SIZE = 50          # máximo que acepta la API
 VTEX_MAX_OFFSET = 2500       # VTEX no pagina más allá de _from=2500
 VTEX_PAGES_PER_CYCLE = 4     # 200 productos por tienda y ciclo
+# Las tiendas con más de 2.500 productos se recorren por tramos de precio, que se parten hasta que cada uno cabe
+# (desde $1: con precio 0 hay miles de productos que no se venden)
+VTEX_PRICE_RANGE = (1, 99_999_999)
 # Carril rápido: en cada ciclo, además del recorrido completo (lento, para el historial), se leen los
 # productos con mayor descuento de todo el catálogo (VTEX lo ordena) o la primera página de la sección
 # de ofertas (Magento, Santa Isabel). Así un descuento grande aparece en minutos, no en horas.
@@ -413,6 +416,15 @@ TOP_DISCOUNT_SECTIONS: Dict[str, tuple] = {
         (OTHER_CATEGORY, "/especial/ofertas-exclusivas-tarjeta-abc/?sz=48", 40),
     ),
 }
+# Recorrido completo de ABC (~30.000 productos, 48 por página): (categoría, ruta, páginas como máximo)
+SECTION_CATALOGS: Dict[str, tuple] = {
+    "abc": tuple((category, f"/{path}/?sz=48", 250) for category, path in (
+        ("tecnologia", "tecnologia"), ("linea_blanca", "linea-blanca"), ("vestuario", "mujer"), ("vestuario", "hombre"),
+        ("vestuario", "ninos"), ("deportes", "deportes"), ("hogar", "hogar"), ("hogar", "dormitorio"),
+        ("hogar", "muebles"), (OTHER_CATEGORY, "otras-lineas"),
+    )),
+}
+SECTION_PAGES_PER_CYCLE = 4
 LISTING_FULL_PAGE = 40   # con menos productos es la última página de la sección
 
 # Todo lo que la tienda anuncia con 70% o más, de cualquier vendedor, departamento por departamento (~55 páginas,
@@ -445,6 +457,15 @@ BIG_DISCOUNT_SECTIONS: Dict[str, tuple] = {
             ("deportes", "cat7280237/Ciclismo"),
             ("deportes", "cat6930448/Camping"),
         )
+    ),
+}
+
+# Con 50% o más hay decenas de miles (casi todo de vendedores externos): de ese tramo, solo lo que venden Falabella y
+# las marcas oficiales.
+OWN_DISCOUNT_SECTIONS: Dict[str, tuple] = {
+    "falabella": tuple(
+        (category, path.replace(f"?{_discount_filter(70)}", f"?{_FALABELLA_1P}{_discount_filter(50)}"), 60)
+        for category, path, _ in BIG_DISCOUNT_SECTIONS["falabella"]
     ),
 }
 
@@ -487,6 +508,22 @@ PARIS_CNSTRC_CATEGORY_GROUPS: Dict[str, str] = {
 # Todo el catálogo de Paris por tramo de descuento: 70% o más (~22 páginas) y, una vez de cada tres, 60% a 70%
 PARIS_CNSTRC_ROOT = "ecommerce-root"
 PARIS_DISCOUNT_BANDS = (("70", "inf"), ("60", "70"))
+# Recorridos de todo lo que Paris anuncia con 40% o más: (grupo, tramo, solo lo que vende Paris). El buscador entrega
+# hasta 10.000 productos por consulta y solo filtra por decenas, así que lo de otros vendedores va por departamento.
+# Sin "modaCircular": es ropa usada, una prenda por aviso.
+PARIS_CNSTRC_MAX_PAGES = 100
+PARIS_FULL_PAGE = 80   # de 100 por página; con menos, es la última
+PARIS_MARKET_PAGES_PER_TURN = 2
+PARIS_OWN_SWEEP = ((PARIS_CNSTRC_ROOT, ("50", "60"), True), (PARIS_CNSTRC_ROOT, ("40", "50"), True))
+PARIS_DEPARTMENTS = (
+    "tecnologia", "electro", "lineablanca", "zapatos", "deportes", "modamujer", "modahombre", "ninos", "belleza",
+    "dormitorio", "muebles", "decohogar", "jugueteria", "Automotriz", "Ferreteria", "Herramientas", "Construccion",
+    "jardinterraza", "Mascotas", "masCategorias", "ctgesc", "Outlet",
+)
+PARIS_MARKET_SWEEP = tuple((g, band, False) for band in (("50", "60"), ("40", "50")) for g in PARIS_DEPARTMENTS)
+
+PARIS_IDS_PER_QUERY = 100
+RECHECK_QUEUE_MAX = 30
 
 # Tiendas con carril rápido (una petición a sus ofertas en cada turno corto)
 HOT_LANE_STORES = (
@@ -498,7 +535,7 @@ HOT_LANE_STORES = (
 )
 # Tiendas con recorrido de catálogo propio (las demás solo leen la watchlist y las categorías)
 CATALOG_STORES = (
-    ("santaisabel", "pcfactory", "spdigital") + tuple(VTEX_STORES) + tuple(MAGENTO_STORES) + tuple(HTML_STORES)
+    ("santaisabel", "pcfactory", "spdigital") + tuple(SECTION_CATALOGS) + tuple(VTEX_STORES) + tuple(MAGENTO_STORES) + tuple(HTML_STORES)
 )
 
 # PC Factory expone una API JSON pública (la que usa su propio sitio): búsqueda, catálogo completo
@@ -958,12 +995,16 @@ def parse_vtex_products(store_id: str, products: Any) -> List[ProductItem]:
             offer = best_in_stock_offer or best_offer or {}
             chosen_sku = best_in_stock_sku or best_sku or {}
             current = float(offer.get("Price") or 0)
-            normal = current if store_id in VTEX_INFLATED_LIST_PRICE else float(offer.get("ListPrice") or 0)
+            normal = float(offer.get("ListPrice") or 0)
+            listed = None
+            if store_id in VTEX_INFLATED_LIST_PRICE:
+                listed, normal = (normal if normal > current else None), current
             # Productos vendidos por unidad de medida (pisos por m², telas por metro): Price viene por
             # unidad y ListPrice no, así que compararlos inventa descuentos del 70% (MK: porcelanato a
             # $13.990,27 el m² con "normal" $59.790). PriceWithoutDiscount sí está en la misma unidad.
             multiplier = float(chosen_sku.get("unitMultiplier") or 1)
             if abs(multiplier - 1.0) > 1e-6:
+                listed = None
                 normal = float(offer.get("PriceWithoutDiscount") or current)
         except (AttributeError, IndexError, TypeError, ValueError):
             continue
@@ -976,7 +1017,7 @@ def parse_vtex_products(store_id: str, products: Any) -> List[ProductItem]:
         items.append(ProductItem(
             id=pid, store_id=store_id, store_name=name, title=title,
             category=_infer_category(title, hint), current_price=current, normal_price=max(normal, current),
-            card_price=None, url=url, image_url=images[0].get("imageUrl") if images else None,
+            card_price=None, list_price=listed, url=url, image_url=images[0].get("imageUrl") if images else None,
             in_stock=int(offer.get("AvailableQuantity") or 0) > 0, timestamp=now, source="direct",
         ))
     return items
@@ -1006,7 +1047,10 @@ def parse_shopify_products(store_id: str, products: Any) -> List[ProductItem]:
         try:
             variant = min(positive, key=lambda v: float(v.get("price") or 0))
             current = float(variant.get("price") or 0)
-            normal = 0.0 if store_id in SHOPIFY_INFLATED_COMPARE_PRICE else float(variant.get("compare_at_price") or 0)
+            normal = float(variant.get("compare_at_price") or 0)
+            listed = None
+            if store_id in SHOPIFY_INFLATED_COMPARE_PRICE:
+                listed, normal = (normal if normal > current else None), 0.0
         except (TypeError, ValueError):
             continue
         title = " ".join(str(raw.get("title") or "").split())
@@ -1019,7 +1063,7 @@ def parse_shopify_products(store_id: str, products: Any) -> List[ProductItem]:
         items.append(ProductItem(
             id=pid, store_id=store_id, store_name=name, title=title,
             category=_infer_category(title, hint), current_price=current, normal_price=max(normal, current),
-            card_price=None, url=url, image_url=images[0].get("src") if images and isinstance(images[0], dict) else None,
+            card_price=None, list_price=listed, url=url, image_url=images[0].get("src") if images and isinstance(images[0], dict) else None,
             in_stock=bool(available), timestamp=now, source="direct",
         ))
     return items
@@ -1317,6 +1361,12 @@ def _abc_prices(node: Any) -> tuple:
     return card, current, current
 
 
+def _abc_list_price(node: Any, current: float) -> Optional[float]:
+    """Precio "normal" que muestra ABC, si es mayor: solo para saber qué descuento anuncia."""
+    listed = _abc_price(node, ".js-normal-price")
+    return listed if listed > current else None
+
+
 def parse_abc_listing(html: str, category_hint: str = "tecnologia") -> List[ProductItem]:
     """
     Productos de ABC (ex La Polar; Salesforce Commerce Cloud). Cada tarjeta
@@ -1367,7 +1417,7 @@ def parse_abc_listing(html: str, category_hint: str = "tecnologia") -> List[Prod
         items.append(ProductItem(
             id=pid, store_id="abc", store_name=STORE_NAMES["abc"], title=title,
             category=_infer_category(title, category_hint), current_price=current,
-            normal_price=normal, card_price=card, url=url,
+            normal_price=normal, card_price=card, list_price=_abc_list_price(tile, current), url=url,
             image_url=image if image and image.startswith("http") else None,
             in_stock="agotado" not in tile.get_text(" ").lower(), timestamp=now, source="direct",
         ))
@@ -1391,7 +1441,7 @@ def parse_abc_product(html: str, url: str) -> Optional[ProductItem]:
     return ProductItem(
         id=pid, store_id="abc", store_name=STORE_NAMES["abc"], title=title,
         category=_infer_category(title, "tecnologia"), current_price=current, normal_price=normal,
-        card_price=card, url=url, in_stock="agotado" not in soup.get_text(" ").lower(),
+        card_price=card, list_price=_abc_list_price(wrapper, current), url=url, in_stock="agotado" not in soup.get_text(" ").lower(),
         timestamp=datetime.now(timezone.utc), source="direct",
     )
 
@@ -1606,6 +1656,33 @@ PRODUCT_PARSERS = {
 }
 
 
+_MENU_LINKS = "nav a[href], .navigation a[href], [class*=menu] a[href], li[class*=level] a[href]"
+_NOT_A_SECTION_RE = re.compile(r"^/?$|^/(?:customer|checkout|wishlist|catalog|catalogsearch|contact|sales|blog|tiendas)\b", re.I)
+
+
+def _magento_menu_sections(html: str, base: str, product_paths: set) -> List[str]:
+    """Rutas de las secciones del menú de una tienda Magento, sin parámetros. Las de ofertas van primero."""
+    from bs4 import BeautifulSoup
+
+    host, found = urllib.parse.urlparse(base).netloc, []
+    for link in BeautifulSoup(html, "html.parser").select(_MENU_LINKS):
+        url = urllib.parse.urlparse(urllib.parse.urljoin(f"{base}/", link["href"].strip()))
+        if url.netloc != host or url.query or url.fragment or _NOT_A_SECTION_RE.search(url.path):
+            continue
+        if url.path not in product_paths and url.path not in found:
+            found.append(url.path)
+    # Donde las secciones terminan en .html, el resto son páginas informativas
+    found = [p for p in found if p.endswith(".html")] or found
+    return sorted(found, key=lambda p: not _SALE_SECTION_RE.search(p))
+
+
+def _split_price_range(price_range: Tuple[int, int]) -> Optional[List[Tuple[int, int]]]:
+    """Parte un tramo de precios en dos, con más detalle en los precios bajos, donde hay más productos."""
+    low, high = price_range
+    middle = int((max(low, 100) * high) ** 0.5)
+    return [(low, middle), (middle + 1, high)] if low < middle < high else None
+
+
 class DirectStoreReader:
     """Consulta directa de Falabella y Ripley con freno automático ante bloqueos."""
 
@@ -1617,6 +1694,9 @@ class DirectStoreReader:
         self.timeout = timeout
         self._catalog_cursor: Dict[str, int] = {}
         self._catalog_pages: Dict[str, int] = {}
+        self._vtex_ranges: Dict[str, List[Optional[tuple]]] = {}   # tramos de precio del recorrido
+        self._vtex_range_idx: Dict[str, int] = {}
+        self._catalog_failed: Dict[str, tuple] = {}   # página del recorrido que falló la última vez
         self._vtex_hot_cursor: Dict[str, int] = {}
         self._vtex_far_cursor: Dict[str, int] = {}     # turnos que siguen más allá de VTEX_HOT_MAX_OFFSET
         self._magento_hot_cursor: Dict[str, int] = {}
@@ -1625,10 +1705,16 @@ class DirectStoreReader:
         self._top_cursor: Dict[str, tuple] = {}
         self._big_discount_cursor: Dict[str, tuple] = {}
         self._paris_band_page: Dict[tuple, int] = {}
+        self._paris_sweep_cursor: Dict[str, tuple] = {}
+        self._own_discount_cursor: Dict[str, tuple] = {}
+        self._section_cursor: Dict[str, tuple] = {}
+        self._recheck_queue: Dict[str, List[str]] = {}   # fichas por releer en el carril rápido
         self._hot_turn: Dict[str, int] = {}
         self._category_cursor: Dict[tuple, int] = {}
         self._category_prev_ids: Dict[tuple, set] = {}
         self._magento_cursor: Dict[str, tuple] = {}
+        self._plain_sections: Dict[str, List[str]] = {}   # secciones del menú de las tiendas sin paginación
+        self._plain_sections_until: Dict[str, float] = {}
         self._magento_page_size: Dict[str, int] = {}   # productos por página que entrega cada tienda
         self._html_hot_cursor: Dict[str, int] = {}
         self._html_seen: Dict[str, set] = {}   # IDs ya vistos de la sección en curso (detecta su final)
@@ -1748,7 +1834,12 @@ class DirectStoreReader:
             return items
         section_idx, page = self._magento_cursor.get(store_id, (0, 1))
         if store_id in MAGENTO_PLAIN_URL_STORES:
-            return self._magento_plain_section(store_id, 0 if lane == "hot" else section_idx, advance=lane != "hot")
+            if lane == "hot":
+                return self._magento_plain_section(store_id, 0, advance=False)
+            for _ in range(MAGENTO_PAGES_PER_CYCLE):
+                items.extend(self._magento_plain_section(
+                    store_id, self._magento_cursor.get(store_id, (0, 1))[0], advance=True))
+            return list({p.id: p for p in items}.values())
         if lane == "hot":
             return self._magento_hot(store_id)
         if lane == "both" and (section_idx % len(sections), page) != (0, 1):
@@ -1824,22 +1915,37 @@ class DirectStoreReader:
         return items
 
     def _magento_plain_section(self, store_id: str, section_idx: int, advance: bool) -> List[ProductItem]:
-        """Primera página de una sección, sin parámetros en la dirección (ver MAGENTO_PLAIN_URL_STORES)."""
-        _, base, _, sections = MAGENTO_STORES[store_id]
+        """
+        Primera página de una sección, sin parámetros en la dirección (ver MAGENTO_PLAIN_URL_STORES). Como no se puede
+        pasar de página, el recorrido usa todas las secciones del menú de la tienda: cada una muestra otros productos.
+        """
+        _, base, _, configured = MAGENTO_STORES[store_id]
+        sections = self._plain_sections.get(store_id) or list(configured)
         path = sections[section_idx % len(sections)]
-        html = self._get_html(store_id, f"{base}{path}", allow_empty=bool(_SALE_SECTION_RE.search(path)))
-        if html is None:
-            if advance and self._empty_page.get(store_id):
-                self._magento_cursor[store_id] = ((section_idx + 1) % len(sections), 1)
-            return []
-        try:
-            items = parse_magento_listing(store_id, html)[0]
-        except (BlockedError, ValueError, KeyError) as exc:
-            self.backoff.record_block(store_id, f"formato inesperado: {exc}")
-            return []
-        self.backoff.record_success(store_id)
+        own = path in configured
+        html = self._get_html(store_id, f"{base}{path}", allow_empty=not own or bool(_SALE_SECTION_RE.search(path)))
+        items: List[ProductItem] = []
+        if html is not None:
+            try:
+                items = parse_magento_listing(store_id, html)[0]
+                self.backoff.record_success(store_id)
+            except (BlockedError, ValueError, KeyError) as exc:
+                if own:
+                    self.backoff.record_block(store_id, f"formato inesperado: {exc}")
+                    return []
+            if own and self.clock() >= self._plain_sections_until.get(store_id, 0.0):
+                found = _magento_menu_sections(html, base, {urllib.parse.urlparse(p.url).path for p in items})
+                self._plain_sections[store_id] = list(dict.fromkeys([*configured, *found]))
+                self._plain_sections_until[store_id] = self.clock() + 86400.0
+                sections = self._plain_sections[store_id]
+        elif self.backoff.is_paused(store_id) or (own and not self._empty_page.get(store_id)):
+            return []   # sin respuesta: el recorrido sigue desde esta misma sección
         if advance:
-            self._magento_cursor[store_id] = ((section_idx + 1) % len(sections), 1)
+            nxt = section_idx % len(sections) + 1
+            if not own and not items:   # del menú, pero sin productos (una página informativa): no se vuelve a leer
+                sections.remove(path)
+                nxt -= 1
+            self._magento_cursor[store_id] = (nxt % len(sections), 1)
         return items
 
     # --- Tiendas leídas desde sus listados web (html_stores.py) ------------------
@@ -2081,8 +2187,11 @@ class DirectStoreReader:
         if self.backoff.is_paused(store_id):
             return None
         url = f"{VTEX_STORES[store_id][1]}/api/catalog_system/pub/products/search{path}"
+        params = params or {}
+        if "fq" in params:   # VTEX rechaza los espacios escritos como "+"
+            url, params = f"{url}?{urllib.parse.urlencode(params, quote_via=urllib.parse.quote)}", {}
         try:
-            resp = self.client.get(url, params=params or {}, timeout=self.timeout)
+            resp = self.client.get(url, params=params, timeout=self.timeout)
         except Exception as exc:
             logger.debug("Error de red en la API VTEX de %s: %s", store_id, exc)
             return None
@@ -2152,20 +2261,39 @@ class DirectStoreReader:
                         self._vtex_far_cursor.pop(store_id, None)
                 return items
         offset = self._catalog_cursor.get(store_id, 0)
+        ranges = self._vtex_ranges.setdefault(store_id, [None])   # None: el catálogo completo, sin partir
+        idx = self._vtex_range_idx.get(store_id, 0) % len(ranges)
         for _ in range(max(1, pages)):
-            result = self._vtex_query(store_id, params={
-                "_from": offset, "_to": offset + VTEX_PAGE_SIZE - 1, "O": "OrderByReleaseDateDESC",
-            })
+            price_range = ranges[idx]
+            params = {"_from": offset, "_to": offset + VTEX_PAGE_SIZE - 1, "O": "OrderByReleaseDateDESC"}
+            if price_range:
+                params["fq"] = "P:[%d TO %d]" % price_range
+            result = self._vtex_query(store_id, params=params)
             if result is None:
+                # Si la misma página falla dos veces se salta: si no, el recorrido se queda ahí para siempre
+                failed = self._catalog_failed.pop(store_id, None) == (idx, offset)
+                if failed:
+                    offset += VTEX_PAGE_SIZE
+                else:
+                    self._catalog_failed[store_id] = (idx, offset)
                 break
+            self._catalog_failed.pop(store_id, None)
             page_items, total = result
             items.extend(page_items)
+            if offset == 0 and (total or 0) > VTEX_MAX_OFFSET:
+                halves = _split_price_range(price_range or VTEX_PRICE_RANGE)
+                if halves:
+                    ranges[idx:idx + 1] = halves
+                    continue
             offset += VTEX_PAGE_SIZE
             limit = min(total or 0, VTEX_MAX_OFFSET)
             if not page_items or offset >= limit:
                 offset = 0
-                break
+                idx = (idx + 1) % len(ranges)
+                if idx == 0:
+                    break
         self._catalog_cursor[store_id] = offset
+        self._vtex_range_idx[store_id] = idx
         return items
 
     @staticmethod
@@ -2276,17 +2404,36 @@ class DirectStoreReader:
             return self._paris_cnstrc_query(target, cat_hint, sort_by="price", sort_order="ascending", only_1p=True)
         return self._listing(store_id, STORE_BASE[store_id] + target, cat_hint, tolerant=True)
 
-    def _next_section_page(self, store_id: str, sections: tuple, cursor: Dict[str, tuple]) -> List[ProductItem]:
-        """Siguiente página de una lista de secciones (categoría, ruta, páginas), recordando por dónde va."""
+    def _next_section_page(
+        self, store_id: str, sections: tuple, cursor: Dict[str, tuple], full_page: int = LISTING_FULL_PAGE,
+    ) -> List[ProductItem]:
+        """
+        Siguiente página de una lista de secciones (categoría, ruta, páginas), recordando por dónde va.
+        Con menos de `full_page` productos, la sección termina ahí.
+        """
         idx, page = cursor.get(store_id, (0, 1))
         cat_hint, path, max_pages = sections[idx % len(sections)]
         url = self._paginated_listing_url(store_id, STORE_BASE[store_id] + path, page)
         items = self._listing(store_id, url, cat_hint, tolerant=True)
-        if len(items) >= LISTING_FULL_PAGE and page < max_pages:
+        if not items and self.backoff.is_paused(store_id):
+            return []   # sigue en la misma página cuando la tienda vuelva a responder
+        if len(items) >= full_page and page < max_pages:
             cursor[store_id] = (idx, page + 1)
         else:
             cursor[store_id] = ((idx + 1) % len(sections), 1)
         return items
+
+    def _section_catalog_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguientes páginas del recorrido de todas las secciones de la tienda."""
+        items: Dict[str, ProductItem] = {}
+        for _ in range(SECTION_PAGES_PER_CYCLE):
+            if self.backoff.is_paused(store_id):
+                break
+            for item in self._next_section_page(
+                store_id, SECTION_CATALOGS[store_id], self._section_cursor, full_page=1,
+            ):
+                items.setdefault(item.id, item)
+        return list(items.values())
 
     def _top_discount_slice(self, store_id: str) -> List[ProductItem]:
         """Siguiente página de los mayores descuentos por departamento de la tienda."""
@@ -2308,14 +2455,34 @@ class DirectStoreReader:
         self._paris_band_page[band] = page + 1 if items else 1
         return items
 
+    def _paris_sweep_page(self, name: str, steps: tuple) -> List[ProductItem]:
+        """Siguiente página de un recorrido de Paris (pasos: grupo, tramo de descuento, solo lo que vende Paris)."""
+        idx, page = self._paris_sweep_cursor.get(name, (0, 1))
+        group, band, only_1p = steps[idx % len(steps)]
+        items = self._paris_cnstrc_query(group, OTHER_CATEGORY, page=page, only_1p=only_1p, discount_band=band)
+        if not items and self.backoff.is_paused("paris"):
+            return []   # sigue en la misma página cuando la tienda vuelva a responder
+        if len(items) >= PARIS_FULL_PAGE and page < PARIS_CNSTRC_MAX_PAGES:
+            self._paris_sweep_cursor[name] = (idx, page + 1)
+        else:
+            self._paris_sweep_cursor[name] = ((idx + 1) % len(steps), 1)
+        return items
+
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
         """Carril rápido: una petición a lo que más cambia (mejor descuento u ofertas) de la tienda."""
         if store_id in BIG_STORE_HOT_SECTIONS:
             # Siempre dos peticiones por turno: con más, Falabella llega a bloquear la lectura
             turn = self._hot_turn.get(store_id, 0)
             self._hot_turn[store_id] = turn + 1
+            recheck = self._recheck_next(store_id)
             if store_id in TOP_DISCOUNT_SECTIONS:
-                items = self._top_discount_slice(store_id)
+                if store_id in OWN_DISCOUNT_SECTIONS and turn % 2 == 1:
+                    items = self._next_section_page(
+                        store_id, OWN_DISCOUNT_SECTIONS[store_id], self._own_discount_cursor)
+                else:
+                    items = self._top_discount_slice(store_id)
+                if recheck is not None:   # releer una oferta por vencer toma el lugar de la segunda petición
+                    return items + [p for p in recheck if p.id not in {i.id for i in items}]
                 if store_id in BIG_DISCOUNT_SECTIONS and turn % 2 == 1:
                     extra = self._big_discount_slice(store_id)
                 elif store_id in CHEAPEST_FIRST_SECTIONS and turn % 4 == 2:
@@ -2326,8 +2493,13 @@ class DirectStoreReader:
                 items = self._big_store_hot_slice(store_id)
                 big_turn = store_id == "paris" and self._use_paris_cnstrc() and turn % 2 == 1
                 extra = self._big_discount_slice(store_id) if big_turn else self._cheapest_first_slice(store_id)
+                if store_id == "paris" and self._use_paris_cnstrc():
+                    # Su servicio de listados es liviano: además, lo propio de 40% o más y lo de otros vendedores
+                    extra = extra + self._paris_sweep_page("propio", PARIS_OWN_SWEEP)
+                    for _ in range(PARIS_MARKET_PAGES_PER_TURN):
+                        extra = extra + self._paris_sweep_page("vendedores", PARIS_MARKET_SWEEP)
             seen = {p.id for p in items}
-            return items + [p for p in extra if p.id not in seen]
+            return items + list({p.id: p for p in extra if p.id not in seen}.values())
         if store_id in VTEX_STORES:
             return self._vtex_catalog_slice(store_id, 0, lane="hot")
         if store_id in MAGENTO_STORES:
@@ -2365,6 +2537,8 @@ class DirectStoreReader:
             return self._magento_catalog_slice(store_id)
         if store_id in HTML_STORES:
             return self._html_catalog_slice(store_id)
+        if store_id in SECTION_CATALOGS:
+            return self._section_catalog_slice(store_id)
         if store_id == "spdigital":
             return self._spdigital_catalog_slice()
         if store_id == "santaisabel":
@@ -2526,6 +2700,49 @@ class DirectStoreReader:
         else:
             return []
         return self._listing(store_id, url, "tecnologia", tolerant=True)
+
+    def queue_recheck(self, store_id: str, urls: List[str]) -> None:
+        """Fichas por releer en los próximos turnos del carril rápido, sin aumentar las peticiones a la tienda."""
+        pending = self._recheck_queue.setdefault(store_id, [])
+        pending.extend(u for u in urls if u not in pending)
+        del pending[RECHECK_QUEUE_MAX:]
+
+    def recheck_pending(self, store_id: str) -> int:
+        return len(self._recheck_queue.get(store_id) or ())
+
+    def _recheck_next(self, store_id: str) -> Optional[List[ProductItem]]:
+        """Relee la siguiente ficha en espera (un turno de cada dos). None si no hay o no le toca."""
+        pending = self._recheck_queue.get(store_id)
+        if not pending or self._hot_turn.get(store_id, 0) % 2 == 0 or self.backoff.is_paused(store_id):
+            return None
+        item = self.fetch_product(store_id, pending.pop(0))
+        return [item] if item else []
+
+    def paris_by_ids(self, product_ids: List[str]) -> Optional[Dict[str, ProductItem]]:
+        """
+        Precio actual de productos de Paris por id ('paris-…'), hasta 100 en una sola petición. Los que no vienen en la
+        respuesta ya no tienen stock. None si el servicio no respondió.
+        """
+        if not product_ids or not self._use_paris_cnstrc() or self.backoff.is_paused("paris"):
+            return None
+        params = [("key", PARIS_CNSTRC_KEY), ("num_results_per_page", PARIS_IDS_PER_QUERY)]
+        params += [("filters[stockLevelForServiceableComunas]", c) for c in PARIS_CNSTRC_STOCK_COMUNAS]
+        params += [("ids", pid.split("-", 1)[-1].upper()) for pid in product_ids[:PARIS_IDS_PER_QUERY]]
+        url = f"{PARIS_CNSTRC_BASE.rsplit('/', 1)[0]}/items?{urllib.parse.urlencode(params)}"
+        try:
+            resp = self.client.get(url, timeout=self.timeout)
+            if getattr(resp, "status_code", 0) in (403, 429):
+                self.backoff.record_block("paris", f"HTTP {resp.status_code}")
+                return None
+            if getattr(resp, "status_code", 0) != 200:
+                return None
+            data = resp.json()
+            if "results" not in (data.get("response") or {}):
+                return None
+            return {p.id: p for p in parse_paris_cnstrc_products(data, OTHER_CATEGORY)}
+        except Exception as exc:
+            logger.debug("No se pudieron releer productos de Paris: %s", exc)
+            return None
 
     def fetch_product(self, store_id: str, url: str) -> Optional[ProductItem]:
         """Precio en tiempo real de un producto. None si la tienda no responde o está en pausa."""
