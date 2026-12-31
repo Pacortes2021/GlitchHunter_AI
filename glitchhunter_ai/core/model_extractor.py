@@ -99,6 +99,16 @@ _CAPACITY_RE = re.compile(r"(?<![\d.,])(?:(\d[.,]\d{3}|\d{1,4}(?:[.,]\d{1,2})?)\
 _LITERS_RE = re.compile(r"\b(\d{2,3})\s*(?:L|lts?|litros)\b", re.IGNORECASE)
 
 
+# Número del procesador: "Core Ultra 5 225U" -> 225u, "i5-1334U" -> 1334u, "Ryzen 5 7520U" -> 7520u
+_CPU_RE = re.compile(
+    r"(?:\bi[3579]|\bcore(?:\s*\(?tm\)?|™)?\s*(?:ultra\s*)?[3579]|\bultra\s*[3579]|\b(?:cu|u|r)[3579]|"
+    r"\bryzen(?:\s*\(?tm\)?|™)?\s*(?:ai\s*)?(?:max\+?\s*)?[3579](?:\s*pro)?|\bceleron|\bpentium|\bathlon(?:\s*(?:silver|gold))?)"
+    r"[\s\-,™®]*(?!(?:128|256|512|1000|1024|2000|2048)\b)(n?\d{3,5}(?:hx3d|x3d|hx|hs|hq|hk|kf|g\d|[uhpvkftxcye])?)\b(?!\s*(?:gb|tb|mb)\b)", re.IGNORECASE)
+_RAM_RE = re.compile(r"\b(\d{1,3})\s*GB\s*(?:de\s+)?(?:RAM|LP?DDR\d)|\bRAM\s*(?:de\s+)?(\d{1,3})\s*GB", re.IGNORECASE)
+# "RTX A1000" es la tarjeta de video de una estación de trabajo, no su modelo
+_GPU_BEFORE_RE = re.compile(r"\b(?:rtx|gtx|quadro|radeon|arc)\s*$", re.IGNORECASE)
+
+
 def _capacity_gb(number: str, unit: str) -> float:
     if re.fullmatch(r"\d[.,]\d{3}", number):
         return float(re.sub(r"[.,]", "", number))
@@ -114,12 +124,16 @@ def product_specs(title: str) -> Dict[str, Any]:
         screen = round(float(m.group(1).replace(",", "."))) if m else None
     sizes = [_capacity_gb(a or b, u or v) for a, u, b, v in _CAPACITY_RE.findall(t)]
     liters = _LITERS_RE.search(t)
+    host = _is_host_device(t)
+    cpu, ram = (_CPU_RE.search(t), _RAM_RE.search(t)) if host else (None, None)
     return {
         "screen": screen,
         "capacity": int(max(sizes)) if sizes else None,
         "liters": int(liters.group(1)) if liters else None,
         "part": bool(_PART_RE.search(t)),
-        "host": _is_host_device(t),
+        "host": host,
+        "cpu": cpu.group(1).lower() if cpu else None,
+        "ram": int(ram.group(1) or ram.group(2)) if ram else None,
         "bundle": bool(_BUNDLE_RE.search(t)),
     }
 
@@ -127,20 +141,23 @@ def product_specs(title: str) -> Dict[str, Any]:
 def specs_key(title: str) -> str:
     """Firma corta de las características, para no compartir una referencia guardada entre variantes."""
     s = product_specs(title)
-    return "-".join(str(s[k] or "") for k in ("screen", "capacity", "liters")) + "-" + "".join(
+    return "-".join(str(s[k] or "") for k in ("screen", "capacity", "liters", "cpu", "ram")) + "-" + "".join(
         k[0] for k in ("part", "host", "bundle") if s[k])
 
 
 def comparable_products(title: str, other: str) -> bool:
     """
     True si dos títulos con el mismo código pueden ser el mismo producto. "U8000H" es una serie de televisores
-    (43" a 85"), y el servicio de instalación o un fusible llevan el código del refrigerador o microondas.
+    (43" a 85"), "PC14250" es una serie de notebooks con distintos procesadores, y el servicio de instalación o un
+    fusible llevan el código del refrigerador o microondas.
     """
     a, b = product_specs(title), product_specs(other)
     if a["part"] != b["part"] or a["host"] != b["host"]:
         return False
     if a["bundle"] and not b["bundle"]:
         return False   # un pack vale más que el producto suelto, y al revés no hay riesgo de falsa oferta
+    if any(a[key] and b[key] and a[key] != b[key] for key in ("cpu", "ram")):
+        return False
     for key in ("screen", "capacity"):
         if a[key] and b[key]:
             # 1000 GB y 1024 GB, o 15.6" y 16", son lo mismo dicho de dos maneras
@@ -179,7 +196,7 @@ def extract_model_code(title: str) -> Optional[str]:
             if any(lower.startswith(p) for p in IGNORED_TAG_PREFIXES):
                 continue
             # Un chip dentro de un equipo (notebook, PC, consola) no identifica el equipo
-            if is_host and COMPONENT_CODE_RE.match(normalize_model_code(code)):
+            if is_host and (COMPONENT_CODE_RE.match(normalize_model_code(code)) or _GPU_BEFORE_RE.search(clean_title[:match.start(1)])):
                 continue
             # "X870E" o "B650M" es el chipset: lo comparten decenas de placas madre de precios muy distintos
             if WIFI_CLASS_RE.match(code) or _FOOTWEAR_RE.search(clean_title):

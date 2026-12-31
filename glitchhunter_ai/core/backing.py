@@ -27,7 +27,8 @@ def usual_price(samples: Iterable[Tuple[Any, Any]], until: datetime) -> Optional
     """
     Precio habitual hasta `until`: la mediana según el tiempo que duró cada precio, no según cuántas veces se
     leyó (un precio que cambia mucho deja más muestras). `samples` = (precio, fecha) en orden cronológico.
-    Retorna {'price', 'days'} o None con menos de 3 lecturas previas.
+    Retorna {'price', 'days', 'seen'} o None con menos de 3 lecturas previas. `days` va desde la primera lectura;
+    `seen` son los días que de verdad estuvo a ese precio o más: un alza de dos días no es un precio habitual.
     """
     points: List[Tuple[datetime, float]] = []
     for price, raw in samples:
@@ -47,7 +48,15 @@ def usual_price(samples: Iterable[Tuple[Any, Any]], until: datetime) -> Optional
         if acc >= half:
             price = value
             break
-    return {"price": round(price, 2), "days": (until - points[0][0]).total_seconds() / 86400.0}
+    seen = 0.0
+    for i, ((at, value), end) in enumerate(zip(points, ends)):
+        if value < price * 0.98:
+            continue
+        gap = (end - at).total_seconds() / 86400.0
+        # Si la lectura siguiente también está a ese precio, se mantuvo entre las dos aunque pasaran semanas
+        kept = i + 1 < len(points) and points[i + 1][1] >= price * 0.98
+        seen += gap if kept else min(gap, MAX_HOLD_DAYS)
+    return {"price": round(price, 2), "days": (until - points[0][0]).total_seconds() / 86400.0, "seen": seen}
 
 
 def last_sustained_high(samples: Iterable[Tuple[Any, Any]], threshold: float) -> Optional[datetime]:
