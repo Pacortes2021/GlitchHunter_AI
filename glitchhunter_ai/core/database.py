@@ -65,6 +65,8 @@ except ImportError:
             ProductItem,
         )
 
+from glitchhunter_ai.core.backing import history_start, is_backed, last_sustained_high, parse_utc, usual_price
+
 logger = logging.getLogger("glitchhunter.database")
 
 
@@ -92,6 +94,9 @@ def _best_price(data: Dict[str, Any]) -> float:
     return float(card) if card is not None and 0 < float(card) < current else current
 
 
+# Hasta esta fecha (UTC) el historial guardaba el precio sin tarjeta; desde entonces, el mejor precio. Al comparar,
+# las lecturas anteriores se llevan a precio con tarjeta: si no, todo producto con tarjeta parece haber bajado ese día
+CARD_PRICE_HISTORY_FROM = "2026-12-30 03:59:00"
 REAL_REFERENCE_MIN_DAYS = 3        # historial previo mínimo para decir cuál era el precio habitual
 MODEL_INDEX_SECONDS = 900.0        # cada cuánto se rehace el índice de modelos
 MODEL_INDEX_MIN_PRODUCTS = 20000   # con menos productos basta la búsqueda directa
@@ -371,6 +376,9 @@ class PriceDatabase:
                 );
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_mkt_ref_expires ON market_reference_cache(expires_at);")
+            cursor.execute("PRAGMA table_info(market_reference_cache);")
+            if "cheapest_price" not in {r[1] for r in cursor.fetchall()}:
+                cursor.execute("ALTER TABLE market_reference_cache ADD COLUMN cheapest_price REAL;")
 
             # 6b. Canal de ofertas: cada oferta se publica UNA vez, con el precio y la hora de recepción.
             # Solo se vuelve a publicar un producto si baja aún más de precio (oferta nueva).
@@ -401,6 +409,10 @@ class PriceDatabase:
                 ("expired_reason", "TEXT"),
                 ("status_changed_at", "TEXT"),
                 ("price_now", "REAL"),
+                # Respaldo: 'historial' | 'mercado' | '' (revisada, sin respaldo) | NULL (aún sin revisar)
+                ("backing", "TEXT"),
+                ("backing_price", "REAL"),
+                ("backing_count", "INTEGER"),   # días de historial o cantidad de tiendas
             ):
                 if col not in feed_cols:
                     cursor.execute(f"ALTER TABLE offer_feed ADD COLUMN {col} {ddl};")
@@ -409,6 +421,7 @@ class PriceDatabase:
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_offer_feed_title ON offer_feed(title_key);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_offer_feed_kind_received ON offer_feed(kind, received_at);")
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_offer_feed_prod_price ON offer_feed(product_id, best_price);")
+            cursor.execute("CREATE INDEX IF NOT EXISTS idx_offer_feed_backing ON offer_feed(backing, id);")
 
             # 7. Tabla de Feedback del Usuario (👍 Buena Oferta / 👎 Falso Positivo)
             cursor.execute("""
@@ -722,6 +735,21 @@ class PriceDatabase:
 
         return len(prod_rows)
 
+    @staticmethod
+    def _comparable_prices(conn: sqlite3.Connection, product_id: Any, rows: Sequence[Any]) -> List[tuple]:
+        """[(precio, fecha)] de un historial ordenado, con las lecturas antiguas llevadas a precio con tarjeta."""
+        samples = [(float(r[0] or 0), str(r[1])) for r in rows]
+        if not samples or samples[0][1] >= CARD_PRICE_HISTORY_FROM:
+            return samples
+        product = conn.execute("SELECT current_price, card_price FROM products WHERE id = ?;", (product_id,)).fetchone()
+        current, card = (float(product[0] or 0), float(product[1] or 0)) if product else (0.0, 0.0)
+        if not 0 < card < current:
+            return samples
+        return [
+            (price * card / current if at < CARD_PRICE_HISTORY_FROM and price > card * 1.01 else price, at)
+            for price, at in samples
+        ]
+
     def get_baseline_price(self, product_id: str, days: int = 30) -> Optional[float]:
         """
         Calcula el precio base histórico de un producto usando la mediana móvil
@@ -760,7 +788,7 @@ class PriceDatabase:
                     time_span_seconds = 86400.0
 
                 if time_span_seconds >= 3600 * BASELINE_MIN_HOURS:
-                    prices = [float(row["price"]) for row in rows if row["price"] is not None and row["price"] > 0]
+                    prices = [price for price, _ in self._comparable_prices(conn, product_id, rows) if price > 0]
                     if len(prices) >= 2:
                         return round(float(statistics.median(prices)), 2)
 
@@ -775,7 +803,7 @@ class PriceDatabase:
                         dt_first = datetime.strptime(t_first, "%Y-%m-%d %H:%M:%S")
                         dt_prod = datetime.strptime(t_prod, "%Y-%m-%d %H:%M:%S")
                         if abs((dt_prod - dt_first).total_seconds()) >= 3600 * BASELINE_MIN_HOURS:
-                            p_val = float(rows[0]["price"])
+                            p_val = self._comparable_prices(conn, product_id, rows)[0][0]
                             if p_val > 0:
                                 return round(p_val, 2)
                     except Exception:
@@ -1429,9 +1457,9 @@ class PriceDatabase:
         payload: Dict[str, Any],
     ) -> Optional[int]:
         """
-        Publica una oferta en el canal si es nueva: el producto nunca se publicó, o ahora está
-        más barato que en su última publicación. Retorna el id de la publicación, o None si ya
-        estaba publicada a este precio (o a uno menor) y no corresponde repetirla.
+        Publica una oferta en el canal si es nueva: el producto nunca se publicó, ahora está más barato que en
+        sus publicaciones, o volvió a bajar después de haber subido. Retorna el id de la publicación, o None si
+        ya estaba publicada a este precio (o a uno menor) y no corresponde repetirla.
         """
         # El mismo producto puede llegar con IDs distintos según la fuente o el formato de una
         # versión anterior: se identifica también por su URL sin parámetros.
@@ -1446,24 +1474,137 @@ class PriceDatabase:
             cursor = conn.cursor()
             self._begin_write(conn)
             cursor.execute(
-                "SELECT MIN(best_price) AS min_price FROM offer_feed WHERE product_id = ? "
+                "SELECT best_price, received_at, product_id, url_key FROM offer_feed WHERE product_id = ? "
                 "OR (url_key IS NOT NULL AND url_key = ?) OR (title_key IS NOT NULL AND title_key = ?);",
                 (product_id, url_key, title_key),
             )
-            row = cursor.fetchone()
-            if row and row["min_price"] is not None:
-                last_min = float(row["min_price"])
-                # Solo es una oferta nueva si baja al menos 2% y $1.000 respecto a su mejor publicación
-                if best_price > last_min * 0.98 or last_min - best_price < 1000:
+            rows = cursor.fetchall()
+            previous = [(float(r["best_price"]), str(r["received_at"])) for r in rows]
+            if previous:
+                # Solo es una oferta nueva si baja al menos 2% y $1.000 respecto de sus publicaciones vigentes:
+                # las anteriores a la última vez que el precio estuvo alto ya son otra baja
+                since = self._last_high(conn, product_id, best_price)
+                blocking = [p for p, at in previous if since is None or at >= since]
+                if blocking and (best_price > min(blocking) * 0.98 or min(blocking) - best_price < 1000):
                     return None
+                own = [p for p, r in zip(previous, rows) 
+                       if r["product_id"] == product_id or (url_key and r["url_key"] == url_key)]
+                lowest, lowest_at = min(own, default=(best_price, ""))
+                if lowest < best_price * 0.98:
+                    payload = dict(payload, previous_low={"price": lowest, "at": lowest_at})
+            try:
+                backing = self._backing_columns(self.find_backing(
+                    product_id, store_id, raw_title, float(best_price), kind=kind))
+            except sqlite3.Error as exc:
+                logger.warning("No se pudo revisar el respaldo de %s: %s", product_id, exc)
+                backing = (None, None, None)   # queda para review_missing_backing
             received_at = datetime.now(timezone.utc).isoformat()
             cursor.execute("""
-                INSERT INTO offer_feed (kind, product_id, store_id, best_price, discount_pct, received_at, payload, url_key, title_key)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
+                INSERT INTO offer_feed (kind, product_id, store_id, best_price, discount_pct, received_at, payload, url_key, title_key,
+                                        backing, backing_price, backing_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (kind, product_id, store_id, float(best_price), float(discount_pct), received_at,
-                  json.dumps(payload, ensure_ascii=False, default=str), url_key, title_key))
+                  json.dumps(payload, ensure_ascii=False, default=str), url_key, title_key, *backing))
             conn.commit()
             return int(cursor.lastrowid)
+
+    @staticmethod
+    def _backing_columns(backing: Optional[Dict[str, Any]]) -> tuple:
+        backing = backing or {}
+        return backing.get("source") or "", backing.get("price"), backing.get("count")
+
+    @staticmethod
+    def _last_high(conn: sqlite3.Connection, product_id: str, best_price: float) -> Optional[str]:
+        """
+        Desde cuándo una publicación cuenta como repetida: la última vez que el producto estuvo bastante más caro
+        (REPOST_MIN_RISE). None si no lo vimos subir. Las de las últimas REPOST_COOLDOWN_HOURS cuentan siempre,
+        para que un precio que sube y baja en el día no llene el canal.
+        """
+        from glitchhunter_ai.config import REPOST_COOLDOWN_HOURS, REPOST_MIN_RISE
+
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        rows = conn.execute(
+            "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? ORDER BY timestamp;",
+            (product_id, history_start(now)),
+        ).fetchall()
+        high = last_sustained_high(PriceDatabase._comparable_prices(conn, product_id, rows), best_price * (1 + REPOST_MIN_RISE / 100.0))
+        if high is None:
+            return None
+        cooldown = now - timedelta(hours=REPOST_COOLDOWN_HOURS)
+        return min(high, cooldown).isoformat()
+
+    def find_backing(
+        self, product_id: str, store_id: str, title: str, best: float,
+        published: Optional[datetime] = None, use_market: bool = True, kind: str = "deal",
+    ) -> Optional[Dict[str, Any]]:
+        """
+        Respaldo real de un precio: {'source': 'historial'|'mercado', 'price', 'count'} o None.
+        - historial: bastante bajo el precio habitual de los 30 días previos, visto al menos BACKED_MIN_DAYS
+          (un error de precio dura horas y su caída es enorme: le basta ERROR_BACKED_MIN_DAYS);
+        - mercado: bastante bajo la otra tienda más barata que tiene el mismo producto (mínimo 2 tiendas).
+        """
+        from glitchhunter_ai.config import BACKED_MIN_DAYS, ERROR_BACKED_MIN_DAYS
+        from glitchhunter_ai.core.model_extractor import extract_model_code
+
+        published = published or datetime.now(timezone.utc).replace(tzinfo=None)
+        with self.get_connection() as conn:
+            usual = self._usual_price(conn, product_id, published)
+        min_days = ERROR_BACKED_MIN_DAYS if kind == "glitch" else BACKED_MIN_DAYS
+        if usual and usual["days"] >= min_days and is_backed(best, usual["price"]):
+            return {"source": "historial", "price": usual["price"], "count": int(usual["days"] + 0.5)}
+        if not use_market:
+            return None
+        from glitchhunter_ai.core.pipeline import PART_RE, REFURBISHED_RE
+
+        code = extract_model_code(title)
+        if not code or PART_RE.search(title) or REFURBISHED_RE.search(title):
+            return None
+        market = self.find_local_cross_store_reference(code, store_id, title=title)
+        cheapest = float((market or {}).get("cheapest_price") or 0)
+        # Mucho menos de la mitad que en cualquier otra tienda, sin haberlo visto bajar: suele ser otro producto
+        if is_backed(best, cheapest) and best >= cheapest * 0.4:
+            return {"source": "mercado", "price": cheapest, "count": int(market["stores_count"])}
+        return None
+
+    @staticmethod
+    def _usual_price(conn: sqlite3.Connection, product_id: Any, published: datetime) -> Optional[Dict[str, float]]:
+        # La lectura que originó la publicación se guarda minutos antes: no es historial previo
+        until = published - timedelta(minutes=15)
+        rows = conn.execute(
+            "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? AND timestamp < ? "
+            "AND price > 0 ORDER BY timestamp;",
+            (product_id, history_start(published), until.strftime("%Y-%m-%d %H:%M:%S")),
+        ).fetchall()
+        return usual_price(PriceDatabase._comparable_prices(conn, product_id, rows), until)
+
+    def _save_backing(self, results: List[tuple]) -> None:
+        """results = [(id de publicación, respaldo o None)]"""
+        with self.get_connection() as conn:
+            conn.executemany(
+                "UPDATE offer_feed SET backing = ?, backing_price = ?, backing_count = ? WHERE id = ?;",
+                [(*self._backing_columns(b), i) for i, b in results],
+            )
+            conn.commit()
+
+    def review_missing_backing(self, limit: int = 1000) -> int:
+        """Revisa el respaldo de publicaciones vigentes de versiones anteriores, de la más nueva a la más antigua."""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT id, kind, product_id, store_id, best_price, received_at, "
+                "COALESCE(json_extract(payload, '$.title'), json_extract(payload, '$.product.title'), '') AS title FROM offer_feed "
+                "WHERE backing IS NULL AND status = 'active' ORDER BY id DESC LIMIT ?;", (int(limit),),
+            ).fetchall()
+        recent = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(days=7)
+        results = []
+        for r in rows:
+            published = parse_utc(r["received_at"]) or recent
+            # Los precios de otras tiendas son los de hoy: no sirven para juzgar una publicación antigua
+            results.append((r["id"], self.find_backing(
+                r["product_id"], r["store_id"], r["title"], float(r["best_price"]), published, use_market=published >= recent,
+                kind=r["kind"],
+            )))
+        self._save_backing(results)
+        return len(results)
 
     def get_feed(
         self,
@@ -1499,14 +1640,10 @@ class PriceDatabase:
         if active_only:
             where.append("status = 'active'")
         if verified_only:
-            where.append(
-                "(COALESCE(json_extract(payload, '$.verified_drop'), 0) = 1 "
-                "OR COALESCE(json_extract(payload, '$.verdict.verified_drop'), 0) = 1 "
-                "OR COALESCE(json_extract(payload, '$.market_stores_count'), 0) >= 2)"
-            )
+            where.append("backing > ''")
         base_sql = """
             SELECT id, kind, product_id, store_id, best_price, discount_pct, received_at, payload,
-                   status, expired_reason, status_changed_at, price_now
+                   status, expired_reason, status_changed_at, price_now, backing, backing_price, backing_count
             FROM offer_feed
         """
         with self.get_connection() as conn:
@@ -1523,7 +1660,6 @@ class PriceDatabase:
                 and before_id == 0
                 and kind is None
                 and not stores
-                and not verified_only
                 and limit >= 20
             ):
                 glitch_quota = min(60, max(10, int(limit) // 5))
@@ -1571,13 +1707,14 @@ class PriceDatabase:
             conn.commit()
         return len(ids)
 
-    def refresh_feed_statuses(self, not_seen_hours: float = 24.0) -> int:
+    def refresh_feed_statuses(self, not_seen_hours: float = 24.0, max_age_days: float = 30.0) -> int:
         """
         Revisa la vigencia de las publicaciones del canal contra el último precio visto de cada producto:
         - 'price_up': ahora cuesta más que en la publicación (al menos 2% y $1.000);
         - 'out_of_stock': el último escaneo lo vio sin stock;
         - 'no_discount': (ofertas) la tienda ya no muestra precio tachado sobre el precio actual;
-        - 'not_seen': ningún escaneo lo ha visto en `not_seen_hours` (puede seguir o no: sin confirmar).
+        - 'not_seen': ningún escaneo lo ha visto en `not_seen_hours` (puede seguir o no: sin confirmar);
+        - 'stable_price': lleva más de `max_age_days` publicada a ese precio: ya es su precio normal.
         Si vuelve a estar al precio publicado (o menos) y con stock, la publicación vuelve a 'active'.
         Las publicaciones retiradas ('withdrawn': nunca fueron una rebaja real) no se revisan más.
         Retorna cuántas publicaciones cambiaron.
@@ -1585,11 +1722,12 @@ class PriceDatabase:
         now = datetime.now(timezone.utc)
         now_iso = now.isoformat()
         stale_cutoff = (now - timedelta(hours=not_seen_hours)).strftime("%Y-%m-%d %H:%M:%S")
+        oldest = (now - timedelta(days=max_age_days)).isoformat()
         changed = 0
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT f.id, f.kind, f.best_price, f.status, f.expired_reason, f.price_now,
+                SELECT f.id, f.kind, f.best_price, f.status, f.expired_reason, f.price_now, f.received_at,
                        p.current_price, p.card_price, p.normal_price, p.in_stock, p.last_updated,
                        CASE WHEN f.kind = 'deal' AND p.current_price >= p.normal_price * 0.98
                             THEN json_extract(f.payload, '$.evidence_source') END AS evidence
@@ -1617,6 +1755,8 @@ class PriceDatabase:
                     status, reason = "expired", "no_discount"
                 elif str(r["last_updated"] or "") < stale_cutoff:
                     status, reason = "expired", "not_seen"
+                elif str(r["received_at"]) < oldest:
+                    status, reason = "expired", "stable_price"
                 else:
                     status, reason = "active", None
                 price_changed = r["price_now"] is None or abs(float(r["price_now"]) - best_now) >= 1
@@ -1691,6 +1831,7 @@ class PriceDatabase:
         min_savings: float = 0.0,
         unpublished_only: bool = False,
         title_terms: Optional[List[str]] = None,
+        include_reposts: bool = True,
     ) -> List[Dict[str, Any]]:
         """
         Retorna ofertas comerciales moderadas (ej: 40% a 64% de descuento)
@@ -1738,10 +1879,24 @@ class PriceDatabase:
                 # Solo productos cuyo título contiene alguno de los términos (Apple, watchlist)
                 query += " AND (" + " OR ".join("LOWER(p.title) LIKE ?" for _ in title_terms) + ")"
                 params.extend(f"%{t.lower()}%" for t in title_terms)
-            if unpublished_only:
-                # Para el canal: solo productos sin publicación a este precio o a uno menor
-                query += """ AND NOT EXISTS (SELECT 1 FROM offer_feed f
-                                             WHERE f.product_id = p.id AND f.best_price <= (CASE WHEN p.card_price > 0 AND p.card_price < p.current_price THEN p.card_price ELSE p.current_price END))"""
+            if unpublished_only and not include_reposts:
+                query += f""" AND NOT EXISTS (SELECT 1 FROM offer_feed f
+                                             WHERE f.product_id = p.id AND f.best_price <= {self._BEST_SQL})"""
+            elif unpublished_only:
+                # Para el canal: solo productos sin publicación a este precio o a uno menor, salvo que después
+                # de publicarlos el precio haya subido y vuelto a bajar (publish_feed_offer decide si corresponde)
+                from glitchhunter_ai.config import REPOST_COOLDOWN_HOURS, REPOST_MIN_RISE
+
+                recent = (datetime.now(timezone.utc) - timedelta(hours=REPOST_COOLDOWN_HOURS)).isoformat()
+                # Basta mirar su última publicación: si el precio subió después de ella, también subió tras las anteriores
+                posted = f"FROM offer_feed f WHERE f.product_id = p.id AND f.best_price <= {self._BEST_SQL}"
+                query += f""" AND (NOT EXISTS (SELECT 1 {posted}) OR EXISTS (
+                    SELECT 1 FROM (SELECT MAX(f.received_at) AS last_post {posted}) lp
+                    WHERE lp.last_post < ? AND (
+                        SELECT COUNT(*) FROM price_history h WHERE h.product_id = p.id
+                        AND h.timestamp > REPLACE(SUBSTR(lp.last_post, 1, 19), 'T', ' ')
+                        AND h.price >= {self._BEST_SQL} * ?) >= 2))"""
+                params.extend([recent, 1 + REPOST_MIN_RISE / 100.0])
             query += " ORDER BY discount_pct DESC LIMIT ?;"
             params.append(int(limit))
 
@@ -1846,7 +2001,7 @@ class PriceDatabase:
 
     def attach_real_references(self, posts: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
         """
-        Agrega a cada publicación `real_reference`: la mediana de los precios que vimos en los 30 días
+        Agrega a cada publicación `real_reference`: el precio habitual que vimos en los 30 días
         anteriores a publicarla, o None si no hay al menos REAL_REFERENCE_MIN_DAYS de historial previo.
         """
         with self.get_connection() as conn:
@@ -1854,34 +2009,10 @@ class PriceDatabase:
                 if "real_reference" in post:
                     continue
                 post["real_reference"] = None
-                try:
-                    published = datetime.fromisoformat(str(post.get("received_at") or "").replace("Z", "+00:00"))
-                except ValueError:
-                    continue
-                if published.tzinfo is not None:
-                    published = published.astimezone(timezone.utc).replace(tzinfo=None)
-                # La lectura que originó la publicación se guarda minutos antes: no es historial previo
-                rows = conn.execute(
-                    "SELECT price, timestamp FROM price_history "
-                    "WHERE product_id = ? AND timestamp >= ? AND timestamp < ? AND price > 0 ORDER BY timestamp;",
-                    (
-                        post.get("product_id"),
-                        (published - timedelta(days=30)).strftime("%Y-%m-%d %H:%M:%S"),
-                        (published - timedelta(minutes=15)).strftime("%Y-%m-%d %H:%M:%S"),
-                    ),
-                ).fetchall()
-                if len(rows) < 3:
-                    continue
-                try:
-                    first = datetime.strptime(str(rows[0]["timestamp"])[:19].replace("T", " "), "%Y-%m-%d %H:%M:%S")
-                except ValueError:
-                    continue
-                days = (published - first).total_seconds() / 86400.0
-                if days >= REAL_REFERENCE_MIN_DAYS:
-                    post["real_reference"] = {
-                        "price": round(float(statistics.median(float(r["price"]) for r in rows)), 2),
-                        "days": int(days + 0.5),
-                    }
+                published = parse_utc(post.get("received_at"))
+                usual = self._usual_price(conn, post.get("product_id"), published) if published else None
+                if usual and usual["days"] >= REAL_REFERENCE_MIN_DAYS:
+                    post["real_reference"] = {"price": usual["price"], "days": int(usual["days"] + 0.5)}
         return posts
 
     def get_price_history_summary(self, product_id: str, days: int = 90) -> Dict[str, Any]:
@@ -2098,7 +2229,7 @@ class PriceDatabase:
         with self.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute("""
-                SELECT median_price, median_normal_price, stores_count, match_method, matched_model
+                SELECT median_price, median_normal_price, stores_count, match_method, matched_model, cheapest_price
                 FROM market_reference_cache
                 WHERE cache_key = ? AND expires_at > ?;
             """, (cache_key, now_str))
@@ -2116,6 +2247,7 @@ class PriceDatabase:
         match_method: str,
         matched_model: Optional[str] = None,
         ttl_hours: float = 8.0,
+        cheapest_price: Optional[float] = None,
     ) -> None:
         """Guarda una referencia de mercado en caché con tiempo de expiración."""
         now = datetime.now(timezone.utc)
@@ -2126,11 +2258,11 @@ class PriceDatabase:
             cursor.execute("""
                 INSERT OR REPLACE INTO market_reference_cache (
                     cache_key, median_price, median_normal_price, stores_count,
-                    match_method, matched_model, created_at, expires_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?);
+                    match_method, matched_model, created_at, expires_at, cheapest_price
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
             """, (
                 cache_key, median_price, median_normal_price, stores_count,
-                match_method, matched_model, now_str, exp_str
+                match_method, matched_model, now_str, exp_str, cheapest_price
             ))
 
     def _model_candidates(self, target: str) -> Optional[List[str]]:
@@ -2243,6 +2375,7 @@ class PriceDatabase:
 
             return {
                 "median_price": reference_price(offers),
+                "cheapest_price": min(offers),
                 "median_normal_price": statistics.median(normals) if normals else None,
                 "stores_count": len(store_prices),
                 "sample_stores": list(store_prices.keys()),

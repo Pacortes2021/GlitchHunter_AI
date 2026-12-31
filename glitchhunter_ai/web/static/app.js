@@ -101,6 +101,7 @@
 
   const INITIAL_LIMIT = 500;
   const MATCHING_LIMIT = 1000;   // publicaciones que se traen al aplicar un filtro
+  const GROUP_VISIBLE = 2;       // tarjetas a la vista de una misma línea de productos y tienda
   const PAGE_STEP = 50;          // ofertas visibles por página en el feed
   const POLL_MS = 30000;
   const WS_PING_MS = 25000;
@@ -114,7 +115,7 @@
     stores: [],         // ids de tienda seleccionados (vacío = todas)
     category: '',       // categoría normalizada ('' = todas)
     search: '',
-    verifiedOnly: false,
+    verifiedOnly: true, // por defecto solo rebajas respaldadas por el historial u otra tienda
     watchlistOnly: false,
     hideExpired: true,  // por defecto ocultar ofertas que subieron de precio o se agotaron
     sortBy: 'recent'    // 'recent' | 'discount' | 'savings'
@@ -146,7 +147,9 @@
   };
 
   function loadFilters() {
-    const saved = storage.getJSON('glitchhunter_filters_v3', {});
+    // De la versión anterior no se recupera verifiedOnly: allí venía apagado de fábrica
+    const saved = storage.getJSON('glitchhunter_filters_v4', null)
+      || { ...storage.getJSON('glitchhunter_filters_v3', {}), verifiedOnly: undefined };
     const f = { ...DEFAULT_FILTERS, stores: [] };
     if (saved && typeof saved === 'object') {
       if (['all', 'glitch', 'deal'].includes(saved.kind)) f.kind = saved.kind;
@@ -164,7 +167,7 @@
 
   function saveFilters() {
     const { search, ...rest } = state.filters;
-    storage.setJSON('glitchhunter_filters_v3', rest);
+    storage.setJSON('glitchhunter_filters_v4', rest);
   }
 
   // ---------------------------------------------------------------------------
@@ -182,6 +185,7 @@
     soundEnabled: storage.get('glitchhunter_sound') !== 'false',
     wsConnected: false,
     unseenNew: 0,
+    openGroups: new Set(),   // grupos que el usuario desplegó
     votes: storage.getJSON('glitchhunter_votes', {}) || {},
     statusSince: null,    // marca de tiempo del servidor para pedir solo cambios de vigencia nuevos
     watchlist: [],
@@ -424,17 +428,9 @@
     };
   }
 
-  function hasVerifiedBacking(post, d) {
-    const verdict = post.verdict || {};
-    const b30 = toNum(verdict.baseline_30d);
-    const mkt = toNum(post.market_median_price);
-    const mktStores = toNum(post.market_stores_count);
-    const ev = String(verdict.evidence_source || '');
-    if (ev === 'descuentos_rata' || ev === 'odum' || ev === 'knasta' || ev === 'knasta_habitual') return true;
-    if (b30 > 0 && d.best > 0 && d.best < b30 * 0.92) return true;
-    if (mkt > 0 && mktStores >= 2 && d.best > 0 && d.best < mkt * 0.92) return true;
-    if (verdict.verified_drop && !(b30 > 0 && d.best >= b30 * 0.95) && ev !== 'carga_masiva') return true;
-    return false;
+  /** Respaldo comprobado por el servidor: contra nuestro historial o contra otra tienda. */
+  function hasVerifiedBacking(post) {
+    return Boolean(post.backing);
   }
 
   function buildProofTags(post, verdict, d) {
@@ -472,7 +468,16 @@
     const evLabel = String(verdict.evidence_label || '');
     const redundantBulkLabel = evSource === 'carga_masiva' || (bulkCnt >= 4 && evLabel.includes('mismo precio exacto'));
 
-    if (d.real && d.best >= b30 * 0.92) {
+    if (post.was_error) {
+      tags.push('<span class="tag tag-neutral" title="Se publicó como error de precio, pero lleva más de 3 días igual">Liquidación</span>');
+    }
+    const backing = post.backing;
+    if (backing && backing.source === 'mercado') {
+      const pct = Math.round((1 - d.best / toNum(backing.price)) * 100);
+      tags.push(`<span class="tag tag-verified" title="La otra tienda más barata lo tiene a ${escapeHtml(formatCLP(backing.price))}">✓ ${pct}% bajo la otra tienda más barata</span>`);
+    } else if (backing) {
+      tags.push(`<span class="tag tag-verified" title="Vimos este producto durante ${toNum(backing.count)} días antes de la baja">✓ Bajó de su precio habitual (${escapeHtml(formatCLP(backing.price))})</span>`);
+    } else if (d.real && d.best >= b30 * 0.92) {
       tags.push(d.discount < 1
         ? '<span class="tag tag-neutral" title="En nuestro historial ya costaba lo mismo o menos">Mismo precio de siempre</span>'
         : '<span class="tag tag-neutral" title="Está apenas bajo el precio que vimos los días previos">Baja menor</span>');
@@ -547,14 +552,25 @@
     const discountHtml = noDrop
       ? '<span class="discount is-flat">Sin baja</span>'
       : `<span class="discount" aria-label="${d.discount}% de descuento">-${d.discount}%</span>`;
-    const beforeLabel = post.before_source === 'habitual' ? 'Habitual'
+    const refLabel = d.real && d.real.source === 'mercado' ? 'En la otra tienda más barata' : 'Habitual';
+    const refTitle = d.real && d.real.source === 'mercado'
+      ? 'El precio más bajo del mismo producto en otras tiendas'
+      : `Precio habitual que vimos en los ${toNum(d.real && d.real.days)} días previos`;
+    const beforeLabel = post.before_estimated ? 'Antes, estimado' : post.before_source === 'habitual' ? 'Habitual'
       : post.before_source === 'otras_tiendas' ? 'En otras tiendas' : 'Antes, según la tienda';
     const beforeHtml = d.real
-      ? `<span class="price-before" title="Mediana de los precios que vimos en los ${toNum(d.real.days)} días previos">Habitual ${noDrop ? formatCLP(d.real.reference) : `<s>${formatCLP(d.real.reference)}</s>`}</span>`
+      ? `<span class="price-before" title="${escapeHtml(refTitle)}">${refLabel} ${noDrop ? formatCLP(d.real.reference) : `<s>${formatCLP(d.real.reference)}</s>`}</span>`
       : `<span class="price-before">${beforeLabel} <s>${formatCLP(d.normal)}</s></span>`;
     const storeClaimHtml = d.real && d.real.store_before
-      ? `<div class="price-note">La tienda dice: antes ${formatCLP(d.real.store_before)} (-${Math.round(toNum(d.real.store_discount_pct))}%)</div>`
+      ? `<div class="price-note">La tienda dice: ${post.before_estimated ? '' : `antes ${formatCLP(d.real.store_before)} `}(-${Math.round(toNum(d.real.store_discount_pct))}%)</div>`
       : '';
+
+    const low = post.previous_low;
+    const extraNotes = [
+      d.real && d.real.source === 'mercado' && toNum(post.usual_price) > 0 ? `Precio habitual en esta tienda: ${formatCLP(post.usual_price)}` : '',
+      low && toNum(low.price) > 0 ? `Ya estuvo a ${formatCLP(low.price)}${low.at ? ` (${formatRelative(low.at)})` : ''}` : '',
+      post.before_estimated ? 'Paris informa solo el % de rebaja; el precio puede exigir su tarjeta' : ''
+    ].filter(Boolean).map(t => `<div class="price-note">${escapeHtml(t)}</div>`).join('');
 
     const voted = dealId ? state.votes[dealId] : undefined;
     const up = toNum(post.upvotes);
@@ -591,6 +607,7 @@
         </div>
         ${storeClaimHtml}
         ${priceNote}
+        ${extraNotes}
         ${post.price_lag_label ? `<div class="price-note">🕒 ${escapeHtml(post.price_lag_label)}</div>` : ''}
         ${marketHtml}
         ${tipsHtml}
@@ -641,6 +658,7 @@
     if (post.expired_reason === 'out_of_stock') return 'Agotada';
     if (post.expired_reason === 'not_seen') return 'Sin confirmar · no la vemos hace más de 24 h';
     if (post.expired_reason === 'no_discount') return 'Expirada · la tienda ya no muestra descuento';
+    if (post.expired_reason === 'stable_price') return 'Expirada · lleva más de 30 días a este precio';
     if (post.expired_reason === 'withdrawn') return 'Retirada · no era una rebaja real';
     return 'Ya no disponible';
   }
@@ -698,7 +716,7 @@
     if (f.kind === 'deal' && d.isGlitch) return false;
     if (f.minDiscount && d.discount < f.minDiscount) return false;
     if (f.maxPrice && d.best > f.maxPrice) return false;
-    if (f.verifiedOnly && !hasVerifiedBacking(entry.post, d)) return false;
+    if (f.verifiedOnly && !hasVerifiedBacking(entry.post)) return false;
     if (f.stores.length && !f.stores.includes(d.storeId)) return false;
     if (f.category && d.category !== f.category) return false;
     if (f.watchlistOnly && !entry.post.is_watchlist_match) return false;
@@ -718,7 +736,7 @@
     if (f.maxPrice) n++;
     if (f.stores.length) n++;
     if (f.category) n++;
-    if (f.verifiedOnly) n++;
+    if (!f.verifiedOnly) n++;
     if (f.watchlistOnly) n++;
     if (!f.hideExpired) n++;
     return n;
@@ -743,6 +761,30 @@
     state.appliedSort = state.filters.sortBy;
   }
 
+  /** Una tienda que rebaja toda una línea ocupa pocas tarjetas, salvo que se esté buscando algo en particular. */
+  function groupingActive() {
+    const f = state.filters;
+    return !f.stores.length && !f.category && !f.watchlistOnly && !f.search.trim();
+  }
+
+  function setGroupButton(el, key, hiddenCount = 0) {
+    let btn = el.querySelector('.btn-group-more');
+    if (!key) {
+      if (btn) btn.remove();
+      return;
+    }
+    if (!btn) {
+      btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'btn btn-secondary btn-group-more';
+      const actions = el.querySelector('.post-actions');
+      if (actions) actions.appendChild(btn);
+    }
+    const store = el.querySelector('.store-name');
+    btn.dataset.groupKey = key;
+    btn.textContent = `Ver ${hiddenCount} ${hiddenCount === 1 ? 'parecida' : 'parecidas'} de ${store ? store.textContent.trim() : 'esta tienda'}`;
+  }
+
   function applyFilters({ resetPage = false } = {}) {
     if (resetPage) state.pageLimit = PAGE_STEP;
     const ordered = sortedEntries();
@@ -753,12 +795,28 @@
     }
     let matchedTotal = 0;
     let shown = 0;
+    const grouping = groupingActive();
+    const groups = new Map();   // group_key -> { count, last: última tarjeta visible del grupo }
     ordered.forEach(entry => {
-      const ok = matches(entry);
+      let ok = matches(entry);
+      const key = grouping && ok && !entry.derived.isGlitch ? entry.post.group_key : null;
+      const group = key ? groups.get(key) || { count: 0, last: null } : null;
+      if (group) {
+        groups.set(key, group);
+        group.count++;
+        if (group.count > GROUP_VISIBLE && !state.openGroups.has(key)) ok = false;
+      }
       if (ok) matchedTotal++;
       const show = ok && matchedTotal <= state.pageLimit;
       entry.el.hidden = !show;
-      if (show) shown++;
+      setGroupButton(entry.el, null);
+      if (show) {
+        shown++;
+        if (group) group.last = entry;
+      }
+    });
+    groups.forEach((g, key) => {
+      if (g.last && g.count > GROUP_VISIBLE && !state.openGroups.has(key)) setGroupButton(g.last.el, key, g.count - GROUP_VISIBLE);
     });
     const moreBtn = $('btn-feed-more');
     if (moreBtn) {
@@ -778,6 +836,7 @@
     let latest = null;
     state.posts.forEach(e => {
       if (hideExp && e.post.status === 'expired') return;
+      if (state.filters.verifiedOnly && !hasVerifiedBacking(e.post)) return;
       total++;
       if (e.derived.isGlitch) glitches++;
       if (!latest || e.post.feed_id > latest.post.feed_id) latest = e;
@@ -804,7 +863,9 @@
         : 'No hay ofertas con estos filtros';
       $('feed-empty-text').textContent = state.posts.size === 0
         ? 'El radar publicará aquí cada oferta apenas la detecte. Esta página se actualiza sola.'
-        : 'Prueba quitando algún filtro o buscando otra palabra.';
+        : state.filters.verifiedOnly
+          ? 'Solo se muestran rebajas confirmadas. Desmarca "Solo con respaldo real" para ver también las que faltan confirmar.'
+          : 'Prueba quitando algún filtro o buscando otra palabra.';
       $('btn-empty-clear').hidden = !hasFilters;
     }
 
@@ -821,6 +882,7 @@
     const hideExp = Boolean(state.filters.hideExpired);
     state.posts.forEach(e => {
       if (hideExp && e.post.status === 'expired') return;
+      if (state.filters.verifiedOnly && !hasVerifiedBacking(e.post)) return;
       storeCounts.set(e.derived.storeId, (storeCounts.get(e.derived.storeId) || 0) + 1);
       if (e.derived.category) catCounts.set(e.derived.category, (catCounts.get(e.derived.category) || 0) + 1);
     });
@@ -883,6 +945,7 @@
     if (input) input.value = '';
     deepSetQuery('');
     applyFilters({ resetPage: true });
+    loadMatching();
   }
 
   // ---------------------------------------------------------------------------
@@ -928,10 +991,14 @@
 
   async function loadFeed() {
     try {
-      const res = await fetch(`/api/feed?limit=${INITIAL_LIMIT}`);
+      // Primero el último id: la portada trae solo las respaldadas, y lo nuevo se pide desde aquí
+      const latest = await fetch('/api/feed?limit=1');
+      const latestPosts = latest.ok ? await latest.json() : [];
+      const res = await fetch(`/api/feed?${matchingParams(state.filters.verifiedOnly ? MATCHING_LIMIT : INITIAL_LIMIT)}`);
       if (res.ok) {
         const posts = await res.json();
         const { added } = registerPosts(Array.isArray(posts) ? posts : []);
+        if (latestPosts.length) state.lastFeedId = Math.max(state.lastFeedId, Number(latestPosts[0].feed_id) || 0);
         const list = $('feed-list');
         // Primera y única vez que se dibuja el historial
         added.reverse().forEach(e => list.appendChild(e.el));
@@ -947,23 +1014,26 @@
     state.appliedSort = 'recent';
     renderFilterChips();
     applyFilters();
-    loadMatching();   // filtros guardados de una visita anterior
   }
 
   /**
-   * Trae del servidor las publicaciones que calzan con los filtros de tipo, descuento y tienda,
+   * Trae del servidor las publicaciones que calzan con los filtros de tipo, descuento, tienda y respaldo,
    * aunque sean más antiguas que las cargadas al inicio (la página parte con las últimas INITIAL_LIMIT).
    */
-  let matchingSeq = 0;
-  async function loadMatching() {
+  function matchingParams(limit) {
     const f = state.filters;
-    if (f.kind === 'all' && !f.minDiscount && !f.stores.length && !f.verifiedOnly) return;
-    const params = new URLSearchParams({ limit: String(MATCHING_LIMIT) });
+    const params = new URLSearchParams({ limit: String(limit) });
     if (f.kind !== 'all') params.set('kind', f.kind);
     if (f.minDiscount) params.set('min_discount', String(f.minDiscount));
     if (f.stores.length) params.set('stores', f.stores.join(','));
     if (f.verifiedOnly) params.set('verified_only', 'true');
     if (f.hideExpired) params.set('active_only', 'true');
+    return params;
+  }
+
+  let matchingSeq = 0;
+  async function loadMatching() {
+    const params = matchingParams(MATCHING_LIMIT);
     const seq = ++matchingSeq;
     try {
       const res = await fetch(`/api/feed?${params}`);
@@ -1083,7 +1153,10 @@
     }
   }
 
-  function notifyNew(added, isTest) {
+  function notifyNew(all, isTest) {
+    // Lo que la portada no muestra tampoco interrumpe, salvo lo vigilado
+    const added = isTest ? all : all.filter(e => matches(e) || e.post.is_watchlist_match);
+    if (!added.length) return;
     const important = added.filter(e => e.derived.isGlitch || e.post.is_watchlist_match);
     if (important.length) sound.ding();
     const top = important.length ? important[important.length - 1] : added[added.length - 1];
@@ -1974,6 +2047,12 @@
   }
 
   async function handleCardInteraction(e) {
+    const groupBtn = e.target.closest('.btn-group-more');
+    if (groupBtn) {
+      state.openGroups.add(groupBtn.dataset.groupKey);
+      applyFilters();
+      return;
+    }
     const histBtn = e.target.closest('.btn-history');
     if (histBtn) { toggleHistoryChart(histBtn); return; }
 
@@ -2102,6 +2181,7 @@
       state.filters.hideExpired = e.target.checked;
       renderFilterChips();
       applyFilters({ resetPage: true });
+      loadMatching();
     });
     $('btn-clear-filters').addEventListener('click', clearFilters);
     $('btn-empty-clear').addEventListener('click', clearFilters);

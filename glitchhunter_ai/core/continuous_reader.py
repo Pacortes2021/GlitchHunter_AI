@@ -68,6 +68,9 @@ class ContinuousReader:
         deep_stores = [s for s in enabled if s not in SHOPIFY_STORES]
         shops = [s for s in SHOPIFY_STORES if s in enabled]
         self.reader.shopify_stores = shops
+        if shops:
+            # Cada arranque parte en otra tienda: empezando siempre por la primera, las últimas no alcanzan su turno
+            self.reader.start_shopify_at(int(time.time() // 3600) % len(shops))
         self.scheduler: StoreScheduler = build_scheduler(
             hot_stores, deep_stores, hot_interval, deep_interval, deep_min, deep_max,
             overrides=parse_interval_overrides(store_intervals),

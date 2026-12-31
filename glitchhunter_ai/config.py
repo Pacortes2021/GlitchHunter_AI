@@ -33,6 +33,14 @@ MIN_HISTORY_DISCOUNT_PERCENTAGE = float(os.getenv("MIN_HISTORY_DISCOUNT_PERCENTA
 # "Error de precio" se reserva a las caídas excepcionales contra el precio real; las demás se publican como oferta
 ERROR_MIN_DISCOUNT = float(os.getenv("ERROR_MIN_DISCOUNT", "65.0"))
 ERROR_MIN_SAVINGS_CLP = float(os.getenv("ERROR_MIN_SAVINGS_CLP", "30000"))
+# Un error de precio dura horas. Si sigue igual pasado este plazo es una liquidación: pasa a "oferta"
+ERROR_MAX_AGE_HOURS = float(os.getenv("ERROR_MAX_AGE_HOURS", "72"))
+# Respaldo: cuánto más barato debe estar que su precio habitual (visto al menos BACKED_MIN_DAYS días) o que la
+# otra tienda más barata. Lo demás se guarda como "sin confirmar" y no sale en la portada.
+BACKED_MIN_DISCOUNT = float(os.getenv("BACKED_MIN_DISCOUNT", "20"))
+BACKED_MIN_SAVINGS_CLP = float(os.getenv("BACKED_MIN_SAVINGS_CLP", "5000"))
+BACKED_MIN_DAYS = float(os.getenv("BACKED_MIN_DAYS", "7"))
+ERROR_BACKED_MIN_DAYS = float(os.getenv("ERROR_BACKED_MIN_DAYS", "1"))   # para los errores de precio
 # Bajas reales (contra el historial o el mercado) que no son error de precio pero sí se publican en el canal
 REAL_DROP_MIN_DISCOUNT = float(os.getenv("REAL_DROP_MIN_DISCOUNT", "30.0"))
 REAL_DROP_MIN_SAVINGS_CLP = float(os.getenv("REAL_DROP_MIN_SAVINGS_CLP", "20000"))
@@ -46,6 +54,11 @@ DEAL_PUBLISH_BATCH = int(os.getenv("DEAL_PUBLISH_BATCH", "3000"))              #
 DEAL_MAX_AGE_HOURS = float(os.getenv("DEAL_MAX_AGE_HOURS", "12"))            # Solo productos vistos recientemente
 # Una publicación pasa a "sin confirmar" si ningún escaneo ve el producto en estas horas
 FEED_NOT_SEEN_HOURS = float(os.getenv("FEED_NOT_SEEN_HOURS", "24"))
+# Tras estos días al mismo precio ya no es una oferta sino su precio normal
+FEED_MAX_AGE_DAYS = float(os.getenv("FEED_MAX_AGE_DAYS", "30"))
+# Una baja ya publicada se repite si el precio subió al menos esto entremedio y pasó este plazo
+REPOST_MIN_RISE = float(os.getenv("REPOST_MIN_RISE", "15"))
+REPOST_COOLDOWN_HOURS = float(os.getenv("REPOST_COOLDOWN_HOURS", "72"))
 # Productos que casi nunca bajan 40% (Apple): para ellos y para las palabras de la watchlist, el canal
 # publica desde un descuento menor. Un -20% en un iPhone nuevo es una oferta real; en una polera no.
 DEAL_PRIORITY_KEYWORDS = [k.strip().lower() for k in os.getenv(

@@ -92,8 +92,9 @@ VTEX_STORES: Dict[str, tuple] = {
 
 # Tiendas Shopify: /products.json es el catálogo público estándar de Shopify (precio, compare_at_price
 # y disponibilidad por variante). Shopify frena por IP en TODAS sus tiendas a la vez (tras ~6 peticiones
-# seguidas responde 403), así que se hace una sola petición Shopify cada SHOPIFY_SPACING_SECONDS,
-# rotando entre tiendas, y un 403 pausa a todas (clave de pausa compartida "shopify").
+# seguidas rechaza), así que se hace una sola petición Shopify cada SHOPIFY_SPACING_SECONDS, rotando entre
+# tiendas. Un 429 (límite de la conexión) pausa a todas con la clave compartida "shopify"; un 403 pausa solo a
+# esa tienda, salvo que SHOPIFY_REJECTIONS_TO_PAUSE_ALL tiendas distintas rechacen sin que ninguna responda.
 # id -> (nombre, sitio, categoría por defecto)
 SHOPIFY_STORES: Dict[str, tuple] = {
     "columbia": ("Columbia", "https://www.columbiachile.cl", "otros"),
@@ -212,6 +213,7 @@ MAGENTO_PAGES_PER_CYCLE = 2
 SHOPIFY_PAGE_SIZE = 250          # máximo de /products.json
 SHOPIFY_SPACING_SECONDS = 90.0   # una petición Shopify (de cualquier tienda) cada 90 s
 SHOPIFY_BACKOFF_KEY = "shopify"
+SHOPIFY_REJECTIONS_TO_PAUSE_ALL = 3
 # /products.json es la API pública de Shopify. Se consulta con un cliente simple que se identifica como
 # lo que es: la imitación de navegador (huella TLS de Chrome) es justo lo que su protección bloquea
 # (403 "Verify your browser" desde cualquier IP), mientras que un cliente honesto recibe 200.
@@ -1596,6 +1598,7 @@ class DirectStoreReader:
         self._shopify_lock = threading.Lock()
         self.shopify_stores: Optional[List[str]] = None   # None = todas; lo fija el lector continuo
         self._shopify_turn = 0                 # índice de la tienda Shopify a la que le toca
+        self._shopify_rejected: set = set()    # tiendas que rechazaron desde la última respuesta buena
         self._shopify_next_at = 0.0            # instante (monotónico) de la próxima petición Shopify
         self._shopify_hot_turn = 0             # siguiente tienda del carril rápido Shopify
         self._shopify_hot_next = False         # alterna turnos de carril rápido y de recorrido
@@ -1897,6 +1900,11 @@ class DirectStoreReader:
         return collected
 
     # --- Tiendas Shopify (/products.json) ---------------------------------------
+    def start_shopify_at(self, turn: int) -> None:
+        """Fija desde qué tienda parte la rotación."""
+        with self._shopify_lock:
+            self._shopify_turn = self._shopify_hot_turn = turn
+
     def _shopify_get(self, store_id: str, path: str, params: Optional[Dict[str, Any]] = None) -> Optional[Any]:
         """GET a una tienda Shopify con la pausa compartida de Shopify. Retorna el JSON o None."""
         if self.backoff.is_paused(SHOPIFY_BACKOFF_KEY) or self.backoff.is_paused(store_id):
@@ -1907,8 +1915,11 @@ class DirectStoreReader:
             logger.debug("Error de red en Shopify (%s): %s", store_id, exc)
             return None
         status = getattr(resp, "status_code", 0)
-        if status in (403, 429):
+        if status == 429:   # límite por conexión: vale para todas las tiendas Shopify
             self.backoff.record_block(SHOPIFY_BACKOFF_KEY, f"HTTP {status} en {store_id}")
+            return None
+        if status == 403:
+            self._shopify_reject(store_id, f"HTTP {status}")
             return None
         if status >= 500:
             self.backoff.record_block(store_id, f"HTTP {status}")
@@ -1918,11 +1929,19 @@ class DirectStoreReader:
         try:
             data = resp.json()
         except Exception:
-            self.backoff.record_block(SHOPIFY_BACKOFF_KEY, f"respuesta no es JSON en {store_id}")
+            self._shopify_reject(store_id, "respuesta no es JSON")
             return None
+        self._shopify_rejected.clear()
         self.backoff.record_success(SHOPIFY_BACKOFF_KEY)
         self.backoff.record_success(store_id)
         return data
+
+    def _shopify_reject(self, store_id: str, reason: str) -> None:
+        """Pausa solo a la tienda que rechaza; a todas si varias distintas rechazan seguidas."""
+        self.backoff.record_block(store_id, reason)
+        self._shopify_rejected.add(store_id)
+        if len(self._shopify_rejected) >= SHOPIFY_REJECTIONS_TO_PAUSE_ALL:
+            self.backoff.record_block(SHOPIFY_BACKOFF_KEY, f"{len(self._shopify_rejected)} tiendas rechazaron seguidas")
 
     def _shopify_catalog_slice(self, store_id: str) -> List[ProductItem]:
         """Una página de 250 productos, solo si es el turno de esta tienda y pasó el espaciado."""
@@ -1989,12 +2008,16 @@ class DirectStoreReader:
                 for _ in range(len(order)):
                     cand = order[self._shopify_hot_turn % len(order)]
                     self._shopify_hot_turn += 1
-                    if self._shopify_sale.get(cand, "?") is not None:   # desconocida o con colección
+                    # desconocida o con colección, y sin pausa propia
+                    if self._shopify_sale.get(cand, "?") is not None and not self.backoff.is_paused(cand):
                         hot_store = cand
                         break
             if hot_store is None:
-                deep_store = order[self._shopify_turn % len(order)]
-                self._shopify_turn += 1
+                for _ in range(len(order)):   # una tienda en pausa no gasta el turno
+                    deep_store = order[self._shopify_turn % len(order)]
+                    self._shopify_turn += 1
+                    if not self.backoff.is_paused(deep_store):
+                        break
         if hot_store is not None:
             if hot_store not in self._shopify_sale:
                 self._shopify_discover_sale(hot_store)

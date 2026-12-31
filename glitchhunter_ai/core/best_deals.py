@@ -196,7 +196,7 @@ class BestDealsCurator:
         with self.db.get_connection() as conn:
             rows = conn.execute(f"""
                 SELECT id, kind, product_id, store_id, best_price, discount_pct, received_at, payload,
-                       status, expired_reason, status_changed_at, price_now, title_key
+                       status, expired_reason, status_changed_at, price_now, title_key, backing, backing_price, backing_count
                 FROM offer_feed WHERE {' AND '.join(where)};
             """, params).fetchall()
         posts = []
@@ -241,7 +241,7 @@ class BestDealsCurator:
         try:
             with self.db.get_connection() as conn:
                 rows = conn.execute(
-                    "SELECT cache_key, median_price FROM market_reference_cache WHERE expires_at > ? AND stores_count >= 2;",
+                    "SELECT cache_key, COALESCE(cheapest_price, median_price) FROM market_reference_cache WHERE expires_at > ? AND stores_count >= 2;",
                     (now,),
                 ).fetchall()
             return {r[0]: float(r[1]) for r in rows if r[1]}
@@ -249,6 +249,8 @@ class BestDealsCurator:
             return {}
 
     def _market_price(self, post: Dict[str, Any], references: Dict[str, float]) -> Optional[float]:
+        if post.get("backing") == "mercado" and post.get("backing_price"):
+            return float(post["backing_price"])
         if not references:
             return None
         title = self._title(post)
@@ -261,7 +263,8 @@ class BestDealsCurator:
             alert_id = (p.get("payload") or {}).get("alert_id")
             v = votes.get(alert_id) or votes.get(p["product_id"])
             p["best_score"], p["best_reasons"] = score_post(p, hist.get(p["product_id"]), v, self._market_price(p, market))
-        return sorted(posts, key=lambda p: (-p["best_score"], -float(p.get("discount_pct") or 0)))
+        # Primero las comprobadas (historial u otra tienda); las demás solo completan la lista
+        return sorted(posts, key=lambda p: (not p.get("backing"), -p["best_score"], -float(p.get("discount_pct") or 0)))
 
     # --- ranking -------------------------------------------------------------------
     def rank(self, days: float = 7.0, limit: int = 20, per_store: int = PER_STORE_DEFAULT,

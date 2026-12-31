@@ -626,14 +626,49 @@ def test_shopify_one_request_per_turn_with_spacing():
     assert client.get.call_args.args[0] == f"{SHOPIFY_STORES[order[1]][1]}/products.json"
 
 
-def test_shopify_403_pauses_all_shopify_stores():
+def _shopify_reader(status):
     client = MagicMock()
-    client.get.return_value = _shopify_response([], status=403)
+    client.get.return_value = _shopify_response([], status=status)
     clock = _FakeClock()
     reader = DirectStoreReader(client=client, backoff=StoreBackoff(clock=clock))
     reader.clock = clock
-    first = list(SHOPIFY_STORES)[0]
-    assert reader.fetch_catalog_slice(first) == []
+    return reader, client, clock
+
+
+def test_shopify_403_pauses_only_that_store_until_several_reject():
+    reader, client, clock = _shopify_reader(403)
+    order = list(SHOPIFY_STORES)
+    assert reader.fetch_catalog_slice(order[0]) == []
+    assert reader.backoff.is_paused(order[0]) and not reader.backoff.is_paused("shopify")
+    # Una tienda que responde corta la racha: el rechazo era solo de la primera
+    client.get.return_value = _shopify_response([])
+    clock.t += 91
+    reader.fetch_catalog_slice(order[1])
+    client.get.return_value = _shopify_response([], status=403)
+    for store in order[2:4]:
+        clock.t += 91
+        reader.fetch_catalog_slice(store)
+    assert not reader.backoff.is_paused("shopify")
+    # Tres distintas seguidas: el freno es para toda la conexión
+    clock.t += 91
+    reader.fetch_catalog_slice(order[4])
+    assert reader.backoff.is_paused("shopify")
+
+
+def test_shopify_paused_store_does_not_use_a_turn():
+    reader, client, clock = _shopify_reader(200)
+    order = list(SHOPIFY_STORES)
+    reader._shopify_sale = {s: None for s in order}   # sin carril rápido: solo recorrido
+    reader.backoff.record_block(order[0], "HTTP 403")
+    assert reader.fetch_shopify_next()[0] == order[1]
+    reader.start_shopify_at(7)
+    clock.t += 91
+    assert reader.fetch_shopify_next()[0] == order[7]
+
+
+def test_shopify_429_pauses_all_shopify_stores():
+    reader, client, _ = _shopify_reader(429)
+    assert reader.fetch_catalog_slice(list(SHOPIFY_STORES)[0]) == []
     assert reader.backoff.is_paused("shopify")
     # Con la pausa compartida, ni la ficha de otra tienda Shopify se consulta
     client.get.reset_mock()
@@ -803,6 +838,14 @@ def test_publish_new_deals_includes_65_plus_with_any_savings_once(tmp_path):
                         in_stock=True)   # 80% con $4.000 de ahorro: sin ahorro mínimo por defecto, también entra
     db.upsert_product(tee)
     db.upsert_product(cheap)
+    # Una tienda chica de ropa u otros solo publica lo que el historial confirma
+    assert pipeline.publish_new_deals() == 0 and db.get_feed() == []
+    with db.get_connection() as conn:
+        conn.executemany(
+            "INSERT INTO price_history (product_id, price, timestamp) VALUES (?, ?, datetime('now', ?));",
+            [(pid, price, f"-{d} days") for pid, price in (("weplay-boxed-tee", 24990), ("weplay-llavero", 7990)) for d in (9, 6, 3)])
+    assert pipeline.publish_new_deals() == 0   # ya revisadas: se vuelve a mirar en unas horas
+    pipeline._rejected_deals.clear()
     assert pipeline.publish_new_deals() == 2
     assert sorted(p["product_id"] for p in db.get_feed()) == ["weplay-boxed-tee", "weplay-llavero"]
     assert pipeline.publish_new_deals() == 0   # ya publicadas a este precio
