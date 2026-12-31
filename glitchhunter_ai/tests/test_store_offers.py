@@ -116,21 +116,26 @@ def test_paris_reads_every_big_discount_by_band():
         query = parse_qs(urlparse(url).query)
         asked.append((url.split("?")[0].rsplit("/", 1)[1], query["filters[discountPercentage]"][0], query["page"][0]))
         response = MagicMock(status_code=200)
+        count = 100 if query["page"][0] == "1" else 30   # la segunda página es la última
         response.json.return_value = {"response": {"results": [
-            {"value": "Silla", "data": {"id": "1", "slug": "silla-111222999", "displayedPrice": 9990, "discountPercentage": 85}}
-        ] if query["page"][0] != "3" else []}}
+            {"value": "Silla", "data": {"id": "1", "slug": f"silla-{len(asked) * 1000 + n + 111000000}",
+                                        "displayedPrice": 9990, "discountPercentage": 85}} for n in range(count)]}}
         return response
 
     client.get.side_effect = get
     reader = DirectStoreReader(client=client)
     reader._use_paris_cnstrc = lambda: True
-    for _ in range(6):
+    laps = []
+    reader.lap_listener = lambda store, sweep: laps.append((store, sweep, len(asked)))
+    for _ in range(3):
         reader._big_discount_slice("paris")
     assert {group for group, _, _ in asked} == {"ecommerce-root"}
-    top, rest = '"70"-"inf"', '"60"-"70"'
-    # Uno de cada tres turnos es para el tramo menor; al llegar a una página vacía vuelve a empezar
-    assert [(band, page) for _, band, page in asked] == [
-        (top, "1"), (top, "2"), (rest, "1"), (top, "3"), (top, "1"), (rest, "2")]
+    assert [(band, page) for _, band, page in asked] == [('"70"-"inf"', p) for p in ("1", "2", "1")]
+    assert laps == [("paris", "70", 2)]   # la vuelta se cuenta al leer la última página
+    asked.clear()
+    for _ in range(2):
+        reader.fetch_hot("paris")
+    assert [(band, page) for _, band, page in asked if band == '"60"-"70"'] == [('"60"-"70"', "1"), ('"60"-"70"', "2")]
 
 
 def test_paris_keeps_extreme_discounts_but_not_a_broken_100():
@@ -141,3 +146,59 @@ def test_paris_keeps_extreme_discounts_but_not_a_broken_100():
 
     assert round(parse(98).discount_percentage) == 98
     assert parse(100).normal_price == 9990
+
+
+# --- Rebajas recién aparecidas --------------------------------------------------------------------------------------
+def _utc(hours_ago):
+    return datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(hours=hours_ago)
+
+
+def test_a_discount_that_was_not_there_in_the_last_laps_is_fresh(db):
+    def seen(pid, hours, pct=75, **extra):
+        item = _item(pid, 10000, 10000 / (1 - pct / 100), timestamp=_utc(hours).replace(tzinfo=timezone.utc), **extra)
+        db.upsert_products_batch([item])
+        db.upsert_products_batch([item.model_copy(update={"timestamp": datetime.now(timezone.utc)})])
+
+    seen("de-antes", 9), seen("recien", 2), seen("tramo-sin-cubrir", 2, pct=65), seen("otra-tienda", 2, store="hites")
+    seen("de-un-vendedor", 2, pct=50, seller="Externo"), seen("de-paris", 2, pct=50, seller="Paris")
+    db.note_lap("paris", "70", _utc(7))
+    kinds = lambda: {o["product_id"]: o["story"]["kind"] for o in db.get_store_offers(40)["offers"]}
+    assert set(kinds().values()) == {"new"}                       # una sola vuelta no basta: pudo saltarse
+    db.note_lap("paris", "70", _utc(6)), db.note_lap("paris", "70", _utc(1))
+    for hours in (6, 5):
+        db.note_lap("paris", "propio", _utc(hours))
+    fresh = {pid for pid, kind in kinds().items() if kind == "fresh"}
+    assert fresh == {"recien", "de-paris"}
+
+
+def test_coverage_starts_over_after_a_long_gap(db):
+    for hours in (30, 29, 2):
+        db.note_lap("paris", "70", _utc(hours))
+    with db.get_connection() as conn:
+        assert db._covered_since(conn) == {}
+    db.note_lap("paris", "70", _utc(1))
+    with db.get_connection() as conn:
+        assert list(db._covered_since(conn)) == [("paris", "70")]
+
+
+def test_an_unanswered_page_neither_advances_nor_ends_the_lap():
+    client = MagicMock()
+    client.get.return_value = MagicMock(status_code=500)
+    reader, laps = DirectStoreReader(client=client), []
+    reader._use_paris_cnstrc = lambda: True
+    reader.lap_listener = lambda *lap: laps.append(lap)
+    reader._paris_sweep_cursor["70"] = (0, 9)
+    assert reader._big_discount_slice("paris") == [] and laps == []
+    assert reader._paris_sweep_cursor["70"] == (0, 9)
+
+
+def test_the_full_history_cleanup_does_not_run_on_every_start(tmp_path, monkeypatch):
+    runs = []
+    monkeypatch.setattr(PriceDatabase, "cleanup_duplicate_price_history", lambda self: runs.append(1) or 0)
+    path = str(tmp_path / "arranque.db")
+    PriceDatabase(path).init_db()      # el servidor la inicializa dos veces en cada arranque
+    again = PriceDatabase(path)
+    assert len(runs) == 1
+    again.set_state("history_dedup_at", (datetime.now(timezone.utc) - timedelta(days=8)).strftime("%Y-%m-%d %H:%M:%S"))
+    PriceDatabase(path)
+    assert len(runs) == 2

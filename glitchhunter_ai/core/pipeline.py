@@ -1209,6 +1209,13 @@ class GlitchHuntingPipeline:
         self._bulk_price_counts.update(counts)
         self._thread_state.extreme_discounts = sum(1 for p in products if p.discount_percentage >= 80.0)
 
+    def note_lap(self, store_id: str, sweep: str) -> None:
+        """Vuelta completa a un tramo de descuento de la tienda (ver PriceDatabase.note_lap)."""
+        try:
+            self.db.note_lap(store_id, sweep)
+        except Exception as exc:
+            logger.warning(f"No se pudo guardar la vuelta de {store_id}/{sweep}: {exc}")
+
     def next_rechecks(self, stores: List[str]) -> List[Dict[str, Any]]:
         """
         Siguientes ofertas por releer en su ficha, repartidas entre las tiendas: hasta 100 de Paris (se piden juntas),

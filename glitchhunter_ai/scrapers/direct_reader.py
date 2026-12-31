@@ -20,7 +20,8 @@ import threading
 import time
 import urllib.parse
 from datetime import datetime, timezone
-from typing import Any, Callable, Dict, List, Optional
+from functools import partial
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from glitchhunter_ai.core.categories import OTHER_CATEGORY, classify_category
 from glitchhunter_ai.core.models import ProductItem
@@ -505,9 +506,7 @@ PARIS_CNSTRC_CATEGORY_GROUPS: Dict[str, str] = {
     "vestuario": "Outlet",
 }
 
-# Todo el catálogo de Paris por tramo de descuento: 70% o más (~22 páginas) y, una vez de cada tres, 60% a 70%
 PARIS_CNSTRC_ROOT = "ecommerce-root"
-PARIS_DISCOUNT_BANDS = (("70", "inf"), ("60", "70"))
 # Recorridos de todo lo que Paris anuncia con 40% o más: (grupo, tramo, solo lo que vende Paris). El buscador entrega
 # hasta 10.000 productos por consulta y solo filtra por decenas, así que lo de otros vendedores va por departamento.
 # Sin "modaCircular": es ropa usada, una prenda por aviso.
@@ -520,6 +519,9 @@ PARIS_DEPARTMENTS = (
     "dormitorio", "muebles", "decohogar", "jugueteria", "Automotriz", "Ferreteria", "Herramientas", "Construccion",
     "jardinterraza", "Mascotas", "masCategorias", "ctgesc", "Outlet",
 )
+# 70% o más (~22 páginas) y 60% a 70% (~75), de cualquier vendedor: se dan la vuelta en cerca de una hora
+PARIS_TOP_SWEEP = ((PARIS_CNSTRC_ROOT, ("70", "inf"), False),)
+PARIS_HIGH_SWEEP = ((PARIS_CNSTRC_ROOT, ("60", "70"), False),)
 PARIS_MARKET_SWEEP = tuple((g, band, False) for band in (("50", "60"), ("40", "50")) for g in PARIS_DEPARTMENTS)
 
 PARIS_IDS_PER_QUERY = 100
@@ -1154,6 +1156,9 @@ def parse_magento_listing(store_id: str, html: str, category_hint: Optional[str]
     return items, total
 
 
+_MAGENTO_PRODUCT_PAGE = "product-info-main"
+
+
 def parse_magento_product(store_id: str, html: str, url: str) -> Optional[ProductItem]:
     """Ficha Magento 2: nombre en el h1 y precios en .product-info-main (igual que HP)."""
     from bs4 import BeautifulSoup
@@ -1704,7 +1709,9 @@ class DirectStoreReader:
         self._cheapest_cursor: Dict[str, int] = {}
         self._top_cursor: Dict[str, tuple] = {}
         self._big_discount_cursor: Dict[str, tuple] = {}
-        self._paris_band_page: Dict[tuple, int] = {}
+        self._paris_answered = False    # la última consulta de listados respondió (aunque viniera vacía)
+        # Avisa cada vuelta completa a un tramo de descuento: lo que aparezca después estrenó esa rebaja
+        self.lap_listener: Optional[Callable[[str, str], None]] = None
         self._paris_sweep_cursor: Dict[str, tuple] = {}
         self._own_discount_cursor: Dict[str, tuple] = {}
         self._section_cursor: Dict[str, tuple] = {}
@@ -2356,6 +2363,7 @@ class DirectStoreReader:
         except Exception as exc:
             logger.debug("Respuesta no JSON en Constructor.io de Paris (%s): %s", group_id, exc)
             return []
+        self._paris_answered = True
         if items:
             self.backoff.record_success("paris")
         return items
@@ -2447,25 +2455,22 @@ class DirectStoreReader:
             return self._next_section_page(store_id, BIG_DISCOUNT_SECTIONS[store_id], self._big_discount_cursor)
         if store_id != "paris" or not self._use_paris_cnstrc():
             return []
-        turn = self._big_discount_cursor.get("paris", (0,))[0]
-        self._big_discount_cursor["paris"] = (turn + 1,)
-        band = PARIS_DISCOUNT_BANDS[1 if turn % 3 == 2 else 0]
-        page = self._paris_band_page.get(band, 1)
-        items = self._paris_cnstrc_query(PARIS_CNSTRC_ROOT, OTHER_CATEGORY, page=page, discount_band=band)
-        self._paris_band_page[band] = page + 1 if items else 1
-        return items
+        return self._paris_sweep_page("70", PARIS_TOP_SWEEP)
 
     def _paris_sweep_page(self, name: str, steps: tuple) -> List[ProductItem]:
         """Siguiente página de un recorrido de Paris (pasos: grupo, tramo de descuento, solo lo que vende Paris)."""
         idx, page = self._paris_sweep_cursor.get(name, (0, 1))
         group, band, only_1p = steps[idx % len(steps)]
+        self._paris_answered = False
         items = self._paris_cnstrc_query(group, OTHER_CATEGORY, page=page, only_1p=only_1p, discount_band=band)
-        if not items and self.backoff.is_paused("paris"):
+        if not items and not self._paris_answered:
             return []   # sigue en la misma página cuando la tienda vuelva a responder
         if len(items) >= PARIS_FULL_PAGE and page < PARIS_CNSTRC_MAX_PAGES:
             self._paris_sweep_cursor[name] = (idx, page + 1)
-        else:
-            self._paris_sweep_cursor[name] = ((idx + 1) % len(steps), 1)
+            return items
+        self._paris_sweep_cursor[name] = ((idx + 1) % len(steps), 1)
+        if idx + 1 >= len(steps) and self.lap_listener is not None:
+            self.lap_listener("paris", name)
         return items
 
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
@@ -2494,7 +2499,8 @@ class DirectStoreReader:
                 big_turn = store_id == "paris" and self._use_paris_cnstrc() and turn % 2 == 1
                 extra = self._big_discount_slice(store_id) if big_turn else self._cheapest_first_slice(store_id)
                 if store_id == "paris" and self._use_paris_cnstrc():
-                    # Su servicio de listados es liviano: además, lo propio de 40% o más y lo de otros vendedores
+                    # Su servicio de listados es liviano: además, 60% a 70%, lo propio de 40% o más y lo de otros
+                    extra = extra + self._paris_sweep_page("60", PARIS_HIGH_SWEEP)
                     extra = extra + self._paris_sweep_page("propio", PARIS_OWN_SWEEP)
                     for _ in range(PARIS_MARKET_PAGES_PER_TURN):
                         extra = extra + self._paris_sweep_page("vendedores", PARIS_MARKET_SWEEP)
@@ -2570,24 +2576,32 @@ class DirectStoreReader:
         allow_empty: una página sin productos (búsqueda sin resultados) no cuenta como bloqueo,
         salvo que sea una verificación anti-bot.
         """
-        self._empty_page[store_id] = False
+        html, outcome = self._get_page(store_id, url, allow_empty)
+        self._empty_page[store_id] = outcome == "empty"
+        return html if outcome == "ok" else None
+
+    def _get_page(self, store_id: str, url: str, allow_empty: bool) -> Tuple[Optional[str], str]:
+        """
+        Página y resultado: "ok"; "empty" (respondió sin productos ni precio; se entrega igual), "gone" (404 o 410) o
+        "failed" (bloqueo, pausa o error). Ver `_get_html`.
+        """
         if self.backoff.is_paused(store_id):
             logger.debug("Lectura directa de %s en pausa (%.0f s restantes).", store_id, self.backoff.remaining_seconds(store_id))
-            return None
+            return None, "failed"
         try:
             resp = self.client.get(url, timeout=self.timeout)
         except Exception as exc:
             logger.debug("Error de red en lectura directa de %s: %s", store_id, exc)
-            return None
+            return None, "failed"
         status = getattr(resp, "status_code", 0)
         if status in (403, 429):
             self.backoff.record_block(store_id, f"HTTP {status}")
-            return None
+            return None, "failed"
         if status >= 500:
             logger.debug("Error temporal HTTP %s en lectura directa de %s (%s).", status, store_id, url)
-            return None
+            return None, "failed"
         if status != 200:
-            return None
+            return None, "gone" if status in (404, 410) else "failed"
         html = resp.text or ""
         data_marker = {
             "paris": "self.__next_f", "jumbo": "self.__next_f", "santaisabel": "self.__next_f", "abc": "data-pid",
@@ -2598,11 +2612,10 @@ class DirectStoreReader:
             lower = html[:20000].lower()
             challenged = any(m in lower for m in _BOT_CHALLENGE_MARKERS)
             if allow_empty and not challenged:
-                self._empty_page[store_id] = True
-                return None
+                return html, "empty"
             self.backoff.record_block(store_id, "verificación anti-bot" if challenged else "página sin datos")
-            return None
-        return html
+            return None, "failed"
+        return html, "ok"
 
     def _listing(self, store_id: str, url: str, category_hint: str, tolerant: bool = False) -> List[ProductItem]:
         """tolerant (búsquedas): sin resultados o con un formato distinto no pausa la tienda."""
@@ -2715,8 +2728,30 @@ class DirectStoreReader:
         pending = self._recheck_queue.get(store_id)
         if not pending or self._hot_turn.get(store_id, 0) % 2 == 0 or self.backoff.is_paused(store_id):
             return None
-        item = self.fetch_product(store_id, pending.pop(0))
+        item, _ = self.recheck_product(store_id, pending.pop(0))
         return [item] if item else []
+
+    def recheck_product(self, store_id: str, url: str) -> Tuple[Optional[ProductItem], bool]:
+        """
+        Relee la ficha de una oferta publicada. Retorna (producto, si la tienda ya no lo vende). Muchas de estas ofertas
+        se agotaron y su ficha queda sin precio: eso no es un bloqueo ni pausa la tienda.
+        """
+        parser = partial(parse_magento_product, store_id) if store_id in MAGENTO_STORES else PRODUCT_PARSERS.get(store_id)
+        if store_id in VTEX_STORES or parser is None:
+            return self.fetch_product(store_id, url), False
+        html, outcome = self._get_page(store_id, url, allow_empty=True)
+        is_product_page = store_id not in MAGENTO_STORES or _MAGENTO_PRODUCT_PAGE in (html or "")
+        if outcome != "ok":
+            return None, outcome == "gone" or (outcome == "empty" and store_id in MAGENTO_STORES and is_product_page)
+        if not is_product_page:
+            return None, False   # la tienda envió a un listado: esos precios son de otros productos
+        try:
+            item = parser(html, url)
+        except (BlockedError, ValueError, KeyError) as exc:
+            logger.debug("Ficha de %s sin datos al releerla (%s): %s", store_id, url, exc)
+            return None, False
+        self.backoff.record_success(store_id)
+        return item, False
 
     def paris_by_ids(self, product_ids: List[str]) -> Optional[Dict[str, ProductItem]]:
         """

@@ -92,6 +92,8 @@ class ContinuousReader:
         if self._recheck_stores and (recheck_provider or hasattr(pipeline, "next_rechecks")):
             self.scheduler.add(RECHECK_KEY, RECHECK_LANE, RECHECK_SECONDS)
         self.pool = ThreadPoolExecutor(max_workers=max(2, workers), thread_name_prefix="lector")
+        if hasattr(pipeline, "note_lap"):
+            self.reader.lap_listener = pipeline.note_lap
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._stats_lock = threading.Lock()
@@ -168,8 +170,11 @@ class ContinuousReader:
                 self.reader.queue_recheck(store_id, [r["url"] for r in pending])
                 continue
             for row in pending:
-                item = self.reader.fetch_product(store_id, row["url"])
-                if item is not None:
+                item, gone = self.reader.recheck_product(store_id, row["url"])
+                if gone and not self._recheck_provider:
+                    self.pipeline.db.mark_out_of_stock([row["product_id"]])
+                    done += 1
+                elif item is not None:
                     self._process(store_id, [item])
                     done += 1
         return done
