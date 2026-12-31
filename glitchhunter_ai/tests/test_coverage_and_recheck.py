@@ -330,3 +330,32 @@ def test_rereading_closes_sold_out_offers_and_keeps_the_rest(pipeline):
     assert _status(pipeline.db, "lacoste-polera-agotada") == ("expired", "out_of_stock")
     assert _status(pipeline.db, "lacoste-polera-vigente") == ("active", None)
     assert not pipeline.direct_reader.backoff.is_paused("lacoste")
+
+
+# --- Un reinicio no manda los recorridos al principio -----------------------------------------------------------------
+def test_sweeps_continue_after_a_restart(pipeline):
+    def start(client):
+        pipeline.direct_reader = DirectStoreReader(client=client)
+        return ContinuousReader(pipeline, 1, 60, 180, 60, 900, store_filter=lambda s: s in ("mimbral", "hites", "sparta"))
+
+    store = VtexStore(6000)
+    first = start(store)
+    for _ in range(9):
+        first.reader.fetch_deep("mimbral", 10)
+    first.reader._magento_cursor["hites"] = (5, 40)
+    first.reader._plain_sections["sparta"] = ["/a.html", "/b.html"]
+    first._save_progress()
+
+    again = start(store)
+    for name in dr._PROGRESS_FIELDS:
+        assert getattr(again.reader, name) == getattr(first.reader, name), name
+    assert again.reader._magento_cursor["hites"] == (5, 40)
+    seen = {p.id for p in again.reader.fetch_deep("mimbral", 10)}
+    assert seen and seen == {p.id for p in first.reader.fetch_deep("mimbral", 10)}   # sigue donde habría seguido
+
+
+def test_a_damaged_progress_does_not_stop_the_radar(pipeline):
+    pipeline.db.set_state("reader_progress", "{roto")
+    pipeline.direct_reader = DirectStoreReader(client=MagicMock())
+    lanes = ContinuousReader(pipeline, 1, 60, 180, 60, 900, store_filter=lambda s: s == "hites")
+    assert lanes.reader._magento_cursor == {}
