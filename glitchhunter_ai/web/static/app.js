@@ -106,7 +106,7 @@
   const POLL_MS = 30000;
   const WS_PING_MS = 25000;
   const NEW_HIGHLIGHT_MS = 8000;
-  const MAX_CATEGORY_CHIPS = 10;
+  const MAX_CATEGORY_CHIPS = 30;
 
   const DEFAULT_FILTERS = Object.freeze({
     kind: 'all',        // 'all' | 'glitch' | 'deal'
@@ -279,15 +279,18 @@
     return first === 'general' ? 'otros' : first.slice(0, 40);
   }
 
-  // Nombres legibles de las categorías internas del radar (core/categories.py)
+  // Nombres legibles de los rubros (core/shelves.py)
   const CATEGORY_LABELS = {
-    notebooks: 'Notebooks', smartphones: 'Celulares', tablets: 'Tablets', televisores: 'Televisores',
+    notebooks: 'Notebooks y computadores', smartphones: 'Celulares', tablets: 'Tablets', televisores: 'Televisores',
     monitores: 'Monitores', consolas: 'Consolas', smartwatch: 'Relojes inteligentes', audio: 'Audio',
-    componentes: 'Componentes PC', gaming: 'Gaming', linea_blanca: 'Línea blanca', accesorios: 'Accesorios',
-    tecnologia: 'Tecnología', computacion: 'Computación', ropa_calzado: 'Ropa y calzado',
+    componentes: 'Componentes PC', gaming: 'Videojuegos y gaming', linea_blanca: 'Línea blanca', accesorios: 'Cables, fundas y cargadores',
+    tecnologia: 'Impresoras, cámaras y redes', computacion: 'Computación', ropa_calzado: 'Ropa y calzado',
     vestuario: 'Ropa y calzado', electrodomesticos: 'Electrodomésticos',
     belleza: 'Belleza y perfumes', deportes: 'Deportes y aire libre', herramientas: 'Herramientas',
-    hogar: 'Hogar y cocina', otros: 'Otros'
+    hogar: 'Hogar y cocina', bolsos_joyas: 'Carteras, joyas y lentes', juguetes: 'Juguetes y coleccionables',
+    libros: 'Libros y música', vinos_licores: 'Vinos y licores', alimentos: 'Alimentos y bebidas', bebes: 'Bebés',
+    mascotas: 'Mascotas', construccion: 'Construcción y baño', automotriz: 'Autos y neumáticos',
+    instrumentos: 'Instrumentos musicales', libreria: 'Librería y oficina', salud: 'Salud y farmacia', otros: 'Otros'
   };
 
   function categoryLabel(c) {
@@ -909,18 +912,17 @@
   }
 
   function updateSummary(visible, shownCount = null) {
-    const hideExp = Boolean(state.filters.hideExpired);
-    let total = 0;
     let glitches = 0;
+    let channelGlitches = 0;
     let latest = null;
     if (storeMode()) {
       updateStoreSummary(visible);
       return;
     }
+    // Solo lo que cumple los filtros: la página tiene cargadas ofertas de búsquedas anteriores
     state.posts.forEach(e => {
-      if (hideExp && e.post.status === 'expired') return;
-      if (state.filters.verifiedOnly && !hasVerifiedBacking(e.post)) return;
-      total++;
+      if (e.derived.isGlitch && e.post.status !== 'expired') channelGlitches++;
+      if (!matches(e)) return;
       if (e.derived.isGlitch) glitches++;
       if (!latest || e.post.feed_id > latest.post.feed_id) latest = e;
     });
@@ -930,8 +932,7 @@
     if (summary && state.loaded) {
       const parts = [];
       if (shown < visible) parts.push(`Mostrando ${shown} de ${visible}`);
-      else if (visible !== total) parts.push(`Mostrando ${visible} de ${total}`);
-      else parts.push(`${total} ${total === 1 ? 'publicación' : 'publicaciones'}`);
+      else parts.push(`${visible} ${visible === 1 ? 'publicación' : 'publicaciones'}`);
       parts.push(`${glitches} ${glitches === 1 ? 'error de precio' : 'errores de precio'}`);
       if (latest) parts.push(`última ${formatRelative(latest.derived.createdAt)}`);
       summary.textContent = parts.join(' · ');
@@ -953,9 +954,10 @@
     }
 
     const kp = $('kpi-posts');
-    if (kp) kp.textContent = String(total);
+    const published = Object.values(state.feedCounts.stores).reduce((sum, n) => sum + n, 0);
+    if (kp) kp.textContent = String(published || state.posts.size);
     const kg = $('kpi-glitches');
-    if (kg) kg.textContent = String(glitches);
+    if (kg) kg.textContent = String(channelGlitches);
   }
 
   /** "Ripley: sin lectura desde el 24-12": la tienda rechaza al radar, así que lo que falta no es que no haya ofertas. */
@@ -1191,6 +1193,7 @@
     if (seq !== countsSeq || !data) return;
     state.feedCounts = { stores: data.stores || {}, categories: data.categories || {} };
     if (!storeMode()) renderFilterChips();
+    updateSummary(...state.lastCounts);
   }
 
   let storeSeq = 0;

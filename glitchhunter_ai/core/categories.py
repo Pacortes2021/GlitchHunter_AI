@@ -36,7 +36,7 @@ _RULES: List[Tuple[str, Tuple[str, ...]]] = [
     ("gaming", ("videojuego", "videojuegos", "ea sports", "juego ps5", "juego ps4", "juego xbox", "juego switch")),
     ("consolas", ("playstation", "ps5", "ps4", "xbox", "nintendo switch", "consola")),
     ("smartwatch", ("smartwatch", "reloj inteligente", "smartband", "apple watch", "galaxy watch", "garmin")),
-    ("audio", ("audifonos", "auriculares", "airpods", "parlante", "soundbar", "barra de sonido", "headset", "microfono")),
+    ("audio", ("audifonos", "audifono", "auriculares", "auricular", "airpods", "galaxy buds", "parlante", "parlantes", "soundbar", "barra de sonido", "headset", "microfono")),
     ("componentes", ("tarjeta de video", "geforce", "rtx", "radeon", "ryzen", "procesador", "placa madre", "ssd", "memoria ram", "ram ddr4", "ram ddr5", "fuente de poder")),
     ("gaming", ("mouse", "teclado", "silla gamer", "volante gamer", "volante logitech", "volante thrustmaster")),
     ("linea_blanca", ("refrigerador", "lavadora", "secadora", "horno", "microondas", "cocina", "freezer", "lavavajillas", "aire acondicionado", "encimera", "campana", "calefont", "termo electrico")),
@@ -85,13 +85,13 @@ def _normalize(text: str) -> str:
 
 # Rubros fuera de la rotación de tecnología del radar (ver DEAL_INCLUDE_NON_TECH)
 NON_TECH_CATEGORIES = {OTHER_CATEGORY, "ropa_calzado", "belleza", "deportes", "herramientas", "hogar"}
-# Rótulos de scrapers que no dicen nada del producto: se reemplazan por la clasificación del título
-GENERIC_CATEGORIES = {"", OTHER_CATEGORY, "general", "tecnologia", "computacion"}
+# "Galaxy S26" sin la palabra "celular": el modelo va pegado a la letra
+_GALAXY_MODEL_RE = re.compile(r"\bgalaxy ([asz])(\d)")
 
 
 def classify_category(title: str) -> str:
     """Categoría del radar para un título, un rubro de NON_TECH_CATEGORIES, 'accesorios' u 'otros'."""
-    t = _normalize(title)
+    t = _GALAXY_MODEL_RE.sub(r"galaxy \1 \2", _normalize(title))
     for cat, pattern in _COMPILED:
         if pattern.search(t):
             return cat
