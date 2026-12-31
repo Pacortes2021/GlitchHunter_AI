@@ -11,7 +11,7 @@ import logging
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from typing import Any, Callable, List, Optional, Tuple
+from typing import Dict, Any, Callable, List, Optional, Tuple
 
 from glitchhunter_ai.core.scheduler import DEEP, HOT, StoreScheduler, build_scheduler, parse_interval_overrides
 from glitchhunter_ai.core.store_health import global_store_health
@@ -58,11 +58,13 @@ class ContinuousReader:
         self.publish_every = publish_every
         self._watchlist_provider = watchlist_provider
         # Reparto entre radares (RADAR_ONLY_STORES / RADAR_SKIP_STORES): este radar solo lee las suyas
+        # (de RADAR_HOT_ONLY_STORES, solo el carril rápido)
+        hot_filter = store_filter
         if store_filter is None:
-            from glitchhunter_ai.config import store_enabled as store_filter
+            from glitchhunter_ai.config import hot_lane_enabled as hot_filter, store_enabled as store_filter
         enabled = [s for s in DIRECT_STORES if store_filter(s)]
         self.stores = enabled
-        hot_stores = [s for s in HOT_LANE_STORES if s in enabled]
+        hot_stores = [s for s in HOT_LANE_STORES if s in DIRECT_STORES and hot_filter(s)]
         deep_stores = [s for s in enabled if s not in SHOPIFY_STORES]
         shops = [s for s in SHOPIFY_STORES if s in enabled]
         self.reader.shopify_stores = shops

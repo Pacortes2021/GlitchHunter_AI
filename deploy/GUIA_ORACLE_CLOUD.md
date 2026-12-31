@@ -188,6 +188,7 @@ Cuando el radar ya funcione en la nube, **apaga el del Mac**. Si quedan los dos 
   - en el servidor, `/opt/glitchhunter/.env`: `RADAR_SKIP_STORES=ripley,paris,falabella,sodimac,shopify` y reinicia;
   - en el PC, su `.env`: `RADAR_ONLY_STORES=ripley,paris,falabella,sodimac,shopify` (`shopify` = todas las tiendas Shopify).
   Así cada tienda la lee un solo radar y no recibe visitas dobles.
+  - Paris rechaza al servidor en su buscador y sus fichas, pero no en sus listados de ofertas. Con `RADAR_HOT_ONLY_STORES=paris` en el servidor (dejándola también en `RADAR_SKIP_STORES`), sus ofertas se leen aunque el PC esté apagado; el buscador sigue en el PC.
 - **Ver todo en el panel del servidor.** El PC puede enviar lo que lee al servidor, que lo procesa como propio:
   1. Abre en el PC un túnel que se reconecta solo (déjalo corriendo en una terminal):
 
