@@ -313,7 +313,7 @@ def test_no_price_error_alert_with_zero_discount(tmp_path):
 def test_store_split_between_radars(monkeypatch):
     """RADAR_ONLY_STORES / RADAR_SKIP_STORES reparten las tiendas entre dos radares sin solaparse."""
     from glitchhunter_ai import config
-    from glitchhunter_ai.core.continuous_reader import SHOPIFY_KEY, ContinuousReader
+    from glitchhunter_ai.core.continuous_reader import RECHECK_KEY, SHOPIFY_KEY, ContinuousReader
 
     blocked = {"ripley", "paris", "sodimac", list(SHOPIFY_STORES)[0]}
     pipeline = MagicMock()
@@ -322,7 +322,7 @@ def test_store_split_between_radars(monkeypatch):
     monkeypatch.setattr(config, "RADAR_ONLY_STORES", set())
     monkeypatch.setattr(config, "RADAR_SKIP_STORES", blocked)
     server = ContinuousReader(pipeline, workers=2, hot_interval=60, deep_interval=180, deep_min=60, deep_max=900)
-    server_stores = {s for (s, _) in server.scheduler.lanes} | set(pipeline.direct_reader.shopify_stores)
+    server_stores = {s for (s, _) in server.scheduler.lanes if s != RECHECK_KEY} | set(pipeline.direct_reader.shopify_stores)
     assert not (server_stores & blocked)
     assert (SHOPIFY_KEY, "turno") in server.scheduler.lanes
     server.pool.shutdown(wait=False)
@@ -332,7 +332,7 @@ def test_store_split_between_radars(monkeypatch):
     home_reader = DirectStoreReader(client=MagicMock())
     pipeline.direct_reader = home_reader
     home = ContinuousReader(pipeline, workers=2, hot_interval=60, deep_interval=180, deep_min=60, deep_max=900)
-    home_stores = {s for (s, _) in home.scheduler.lanes if s != SHOPIFY_KEY} | set(home_reader.shopify_stores)
+    home_stores = {s for (s, _) in home.scheduler.lanes if s not in (SHOPIFY_KEY, RECHECK_KEY)} | set(home_reader.shopify_stores)
     assert home_stores == blocked
     assert home_reader.shopify_stores == [list(SHOPIFY_STORES)[0]]
     home.pool.shutdown(wait=False)
@@ -609,18 +609,19 @@ def test_big_store_hot_lane_rotates_discount_sections():
 
     reader._listing = fake_listing
 
-    # Falabella: en cada turno, una página de mayores descuentos y otra que alterna entre sus secciones, todo lo que
-    # tiene 70% o más en los demás departamentos y lo más barato. Siempre dos peticiones.
+    # Falabella: un turno lee los mayores descuentos y sus secciones (o lo más barato); el siguiente recorre todos los
+    # departamentos: 50% o más de la tienda y marcas oficiales, y 70% o más de cualquier vendedor. Siempre dos peticiones.
     for _ in range(4):
         reader.fetch_hot("falabella")
     fal_urls = [u for s, u, _, _ in seen if s == "falabella"]
     assert len(fal_urls) == 8
     assert "/Tecnologia?" in fal_urls[0] and "discount=70%25" in fal_urls[0]
     assert "/Smartphones?" in fal_urls[1] and "discount=30%25" in fal_urls[1]
-    assert "/Electrohogar?" in fal_urls[2]   # la página anterior venía incompleta: pasa a la sección siguiente
+    assert "/Mujer?" in fal_urls[2] and "discount=50%25" in fal_urls[2] and "sellerId" in fal_urls[2]
     assert "/Mujer?" in fal_urls[3] and "discount=70%25" in fal_urls[3] and "sellerId" not in fal_urls[3]
+    assert "/Electrohogar?" in fal_urls[4]   # la página anterior venía incompleta: pasa a la sección siguiente
     assert "/Smart-TV?" in fal_urls[5] and "asc" in fal_urls[5]
-    assert "/Hombre?" in fal_urls[7]
+    assert "/Hombre?" in fal_urls[6] and "/Hombre?" in fal_urls[7]
 
     seen.clear()
     for _ in range(12):

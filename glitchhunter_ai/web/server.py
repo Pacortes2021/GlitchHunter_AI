@@ -16,7 +16,7 @@ import re
 import time
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -1173,6 +1173,17 @@ async def ingest_products(req: IngestRequest):
     return {"status": "ok", "store_id": store_id, "received": len(products), "fresh": fresh, "alerts": len(alerts)}
 
 
+@app.get("/api/recheck", dependencies=[Depends(verify_admin_key)])
+async def get_rechecks(stores: str = Query(..., max_length=2000, description="Tiendas separadas por coma")):
+    """
+    Ofertas publicadas que el recolector debe releer en su ficha: las de tiendas que este servidor no puede leer y que
+    ninguna lectura ha visto en horas. Las devuelve por /api/ingest, como cualquier lectura.
+    """
+    store_list = [s.strip().lower() for s in stores.split(",") if s.strip()][:50]
+    loop = asyncio.get_running_loop()
+    return {"offers": await loop.run_in_executor(None, pipeline.next_rechecks, store_list)}
+
+
 @app.post("/api/search/live/{job_id}/ingest", dependencies=[Depends(verify_admin_key)])
 async def ingest_live_search_results(job_id: str, req: IngestRequest):
     """Recibe resultados de búsqueda en vivo desde el recolector residencial."""
@@ -1364,8 +1375,27 @@ async def get_status():
 
 @app.get("/api/store-health")
 async def get_store_health():
-    """Retorna la matriz de salud, latencia y tiempos de respuesta de cada scraper."""
-    return {"stores": global_store_health.get_matrix()}
+    """Matriz de salud, latencia y tiempos de respuesta de cada tienda, y cuáles llevan más de un día sin lectura."""
+    loop = asyncio.get_running_loop()
+    return {"stores": global_store_health.get_matrix(), "unread": await loop.run_in_executor(None, unread_stores)}
+
+
+UNREAD_AFTER_HOURS = 24.0
+_UNREAD_CACHE: Dict[str, Any] = {"at": 0.0, "stores": []}
+
+
+def unread_stores() -> List[Dict[str, Any]]:
+    """Tiendas del radar sin ninguna lectura en el último día (la tienda la rechaza o no entrega productos)."""
+    if time.monotonic() - _UNREAD_CACHE["at"] > 300 or not _UNREAD_CACHE["at"]:
+        last = db.last_read_by_store()
+        limit = datetime.now(timezone.utc) - timedelta(hours=UNREAD_AFTER_HOURS)
+        stores = []
+        for store_id, name in DIRECT_STORE_NAMES.items():
+            seen = parse_utc(last[store_id]).replace(tzinfo=timezone.utc) if last.get(store_id) else None
+            if store_id in DIRECT_STORES and (seen is None or seen < limit):
+                stores.append({"store_id": store_id, "store_name": name, "last_read_at": seen.isoformat() if seen else None})
+        _UNREAD_CACHE.update(at=time.monotonic(), stores=sorted(stores, key=lambda s: s["store_name"].lower()))
+    return _UNREAD_CACHE["stores"]
 
 
 class DealFeedbackRequest(BaseModel):

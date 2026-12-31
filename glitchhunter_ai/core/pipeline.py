@@ -83,6 +83,8 @@ PRIORITY_ACCESSORY_RE = re.compile(r"\b(?:para|compatible|compatibles|for|con\s+
 
 # Diferencia con la mediana de otras tiendas para tratarlo como posible error de precio
 MARKET_GLITCH_MIN_DISCOUNT = 50.0
+RECHECK_RETRY_SECONDS = 12 * 3600.0   # una oferta que no se pudo releer no se vuelve a intentar antes
+RECHECK_MAX_STORES = 8                # tiendas por turno de relectura (una petición a cada una)
 CLEARANCE_MIN_EXTREME = 5
 
 GENERIC_BRAND_NAMES = {"generico", "genérico", "oem", "sin marca", "generic", "importado"}
@@ -349,6 +351,8 @@ class GlitchHuntingPipeline:
         self._rejected_deals: OrderedDict = OrderedDict()   # (product_id, precio) rechazados -> hasta cuándo
         self._next_repost_check = 0.0
         self._rejected_deals_max = 60000   # con menos, los rechazados se olvidan y vuelven a ocupar los cupos
+        self._recheck_lock = threading.Lock()
+        self._rechecked: Dict[str, float] = {}   # ofertas releídas en su ficha y cuándo
         self.forwarder = None   # core/forwarder.Forwarder: envía cada lectura a otro radar (FORWARD_TO_URL)
         self.forward_only = bool(forward_only)
         self._forward_seen_prices: Dict[str, float] = {}
@@ -1204,6 +1208,31 @@ class GlitchHuntingPipeline:
             logger.info(f"📦 [Carga masiva] {len(counts)} producto(s) con precio repetido en {', '.join(stores)}.")
         self._bulk_price_counts.update(counts)
         self._thread_state.extreme_discounts = sum(1 for p in products if p.discount_percentage >= 80.0)
+
+    def next_rechecks(self, stores: List[str]) -> List[Dict[str, Any]]:
+        """
+        Siguientes ofertas por releer en su ficha, repartidas entre las tiendas: hasta 100 de Paris (se piden juntas),
+        5 de las que esperan turno en su carril rápido y 1 de las demás. La misma no se repite antes de 12 horas.
+        """
+        from glitchhunter_ai.scrapers.direct_reader import BIG_STORE_HOT_SECTIONS, PARIS_IDS_PER_QUERY
+
+        now = time.monotonic()
+        picked: List[Dict[str, Any]] = []
+        per_store: Dict[str, int] = {}
+        rows = self.db.offers_to_recheck(stores)
+        with self._recheck_lock:
+            self._rechecked = {k: t for k, t in self._rechecked.items() if now - t < RECHECK_RETRY_SECONDS}
+            for row in rows:
+                store_id = row["store_id"]
+                cap = PARIS_IDS_PER_QUERY if store_id == "paris" else 5 if store_id in BIG_STORE_HOT_SECTIONS else 1
+                if row["product_id"] in self._rechecked or per_store.get(store_id, 0) >= cap:
+                    continue
+                if store_id not in per_store and len(per_store) >= RECHECK_MAX_STORES:
+                    continue
+                per_store[store_id] = per_store.get(store_id, 0) + 1
+                self._rechecked[row["product_id"]] = now
+                picked.append({"store_id": store_id, "product_id": row["product_id"], "url": row["url"]})
+        return picked
 
     def refresh_feed_statuses(self) -> int:
         """Marca como expiradas (o reactiva) las publicaciones del canal según el último precio visto."""

@@ -8,6 +8,7 @@ procesa apenas llega.
 """
 
 import logging
+import re
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -16,6 +17,7 @@ from typing import Dict, Any, Callable, List, Optional, Tuple
 from glitchhunter_ai.core.scheduler import DEEP, HOT, StoreScheduler, build_scheduler, parse_interval_overrides
 from glitchhunter_ai.core.store_health import global_store_health
 from glitchhunter_ai.scrapers.direct_reader import (
+    BIG_STORE_HOT_SECTIONS,
     CATALOG_STORES,
     DIRECT_STORES,
     HOT_LANE_STORES,
@@ -27,6 +29,11 @@ logger = logging.getLogger("GlitchHunter.Readers")
 
 SHOPIFY_KEY = "shopify"
 SHOPIFY_LANE = "turno"
+RECHECK_KEY = "vigencia"
+RECHECK_LANE = "turno"
+RECHECK_SECONDS = 60.0        # cada cuánto se releen ofertas publicadas que ninguna lectura ha visto hace horas
+RECHECK_QUEUE_FULL = 5        # fichas en espera por tienda antes de pedir más
+_PARIS_ID_RE = re.compile(r"^paris-(mk[a-z0-9]{6,}|\d{5,})$")
 SHOPIFY_POLL_SECONDS = 10.0   # fetch_shopify_next respeta su propio espaciado global
 WATCHLIST_BATCH_SIZE = 8      # máximo de palabras de búsqueda por turno en grandes tiendas
 
@@ -48,6 +55,7 @@ class ContinuousReader:
         on_published: Optional[Callable[[int], Any]] = None,
         store_filter: Optional[Callable[[str], bool]] = None,
         watchlist_provider: Optional[Callable[[], List[str]]] = None,
+        recheck_provider: Optional[Callable[[List[str]], List[Dict[str, Any]]]] = None,
     ):
         self.pipeline = pipeline
         self.reader = pipeline.direct_reader
@@ -77,6 +85,12 @@ class ContinuousReader:
         )
         if shops:
             self.scheduler.add(SHOPIFY_KEY, SHOPIFY_LANE, SHOPIFY_POLL_SECONDS)
+        # Ofertas por releer: las propias o, en el recolector, las que pide el servidor (recheck_provider)
+        self._recheck_provider = recheck_provider
+        self._recheck_stores = [
+            s for s in dict.fromkeys(enabled + [s for s in hot_stores if s == "paris"]) if s not in SHOPIFY_STORES]
+        if self._recheck_stores and (recheck_provider or hasattr(pipeline, "next_rechecks")):
+            self.scheduler.add(RECHECK_KEY, RECHECK_LANE, RECHECK_SECONDS)
         self.pool = ThreadPoolExecutor(max_workers=max(2, workers), thread_name_prefix="lector")
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -127,7 +141,48 @@ class ContinuousReader:
             self._minute["alerts"] += len(alerts)
         return alerts, fresh
 
+    def run_recheck(self) -> int:
+        """
+        Relee en la tienda las ofertas publicadas que las lecturas normales dejaron de ver, para que una oferta que
+        sigue vigente no venza solo porque no volvimos a pasar por ella. Retorna cuántas releyó.
+        """
+        stores = [
+            s for s in self._recheck_stores
+            if not self.reader.backoff.is_paused(s) and self.reader.recheck_pending(s) < RECHECK_QUEUE_FULL
+            and not (s == "paris" and self._recheck_provider)   # las de Paris las relee el servidor
+        ]
+        rows = self._recheck_provider(stores) if self._recheck_provider else self.pipeline.next_rechecks(stores)
+        by_store: Dict[str, List[Dict[str, Any]]] = {}
+        for row in rows:
+            by_store.setdefault(row["store_id"], []).append(row)
+        done = 0
+        paris = [r["product_id"] for r in by_store.pop("paris", []) if _PARIS_ID_RE.match(r["product_id"])]
+        found = self.reader.paris_by_ids(paris) if paris else None
+        if found is not None:
+            self.pipeline.db.mark_out_of_stock([i for i in paris if i not in found])
+            if found:
+                self._process("paris", list(found.values()))
+            done += len(paris)
+        for store_id, pending in by_store.items():
+            if store_id in BIG_STORE_HOT_SECTIONS:   # van en su carril rápido, sin sumar peticiones
+                self.reader.queue_recheck(store_id, [r["url"] for r in pending])
+                continue
+            for row in pending:
+                item = self.reader.fetch_product(store_id, row["url"])
+                if item is not None:
+                    self._process(store_id, [item])
+                    done += 1
+        return done
+
     def run_lane(self, store_id: str, lane: str) -> None:
+        if store_id == RECHECK_KEY:
+            try:
+                self.run_recheck()
+            except Exception as exc:
+                logger.warning("⚠️ [Vigencia] No se pudieron releer ofertas: %s", exc)
+            finally:
+                self.scheduler.done(store_id, lane, 0, 0)
+            return
         count, fresh, ok = 0, 0, True
         target_store = store_id
         fetch_ms = 0.0

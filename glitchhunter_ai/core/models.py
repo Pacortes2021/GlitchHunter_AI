@@ -46,6 +46,8 @@ class ProductItem(BaseModel):
     current_price: float = Field(..., ge=0.0, description="Precio actual de oferta o venta normal")
     normal_price: float = Field(..., ge=0.0, description="Precio de referencia / lista previo al descuento")
     card_price: Optional[float] = Field(default=None, ge=0.0, description="Precio exclusivo con tarjeta de la tienda (CMR, Ripley, Cencosud)")
+    list_price: Optional[float] = Field(default=None, ge=0.0, description=(
+        "Precio 'antes' que anuncia la tienda cuando no sirve de referencia (inflado en todo el catálogo)"))
     url: str = Field(..., description="Enlace directo a la publicación del producto")
     add_to_cart_url: Optional[str] = Field(default=None, description="URL directa para agregar al carrito en 1 clic (Sniper Mode)")
     image_url: Optional[str] = Field(default=None, description="URL de la imagen principal del producto")

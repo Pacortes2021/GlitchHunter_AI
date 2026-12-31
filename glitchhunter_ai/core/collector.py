@@ -12,6 +12,7 @@ import logging
 import signal
 import threading
 import time
+import urllib.parse
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -140,6 +141,7 @@ class CollectorRunner:
             catalog_pages=DIRECT_PCFACTORY_PAGES_PER_CYCLE,
             speed_fn=_collector_event_speed,
             watchlist_provider=self.watchlist_cache.get_keywords,
+            recheck_provider=self.fetch_rechecks,
         )
         self._stop = threading.Event()
         self._seen_search_jobs: set = set()
@@ -151,6 +153,22 @@ class CollectorRunner:
         req = urllib.request.Request(url, headers=headers, method="GET")
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
+
+    def fetch_rechecks(self, stores: List[str]) -> List[Dict[str, Any]]:
+        """Ofertas publicadas que el servidor pide releer, de las tiendas que lee este equipo."""
+        if not stores:
+            return []
+        url = f"{self.forward_url}/api/recheck?stores={urllib.parse.quote(','.join(stores))}"
+        try:
+            data = (self._get_json_fn or self._auth_get_json)(url, 10.0)
+        except Exception as exc:
+            logger.debug("No se pudieron pedir las ofertas por releer: %s", exc)
+            return []
+        rows = data.get("offers") if isinstance(data, dict) else None
+        return [
+            r for r in rows or []
+            if isinstance(r, dict) and r.get("store_id") in stores and str(r.get("url") or "").startswith("https://")
+        ]
 
     def poll_live_searches_once(self) -> int:
         """Consulta búsquedas en vivo pendientes en el servidor principal y aporta tiendas locales."""

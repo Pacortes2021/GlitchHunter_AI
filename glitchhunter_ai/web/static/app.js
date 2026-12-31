@@ -185,6 +185,7 @@
   const state = {
     posts: new Map(),     // feed_id -> { post, el, derived }
     byProduct: new Map(), // product.id -> feed_id de su publicación más reciente
+    unreadStores: [], // tiendas sin ninguna lectura en el último día
     storeOffers: new Map(), // product.id -> { post, el, derived } de lo que anuncian las tiendas con el % elegido
     storeTotals: {},      // tienda -> cuántos productos anuncia con ese %
     storeLoading: false,
@@ -952,6 +953,18 @@
     if (kg) kg.textContent = String(glitches);
   }
 
+  /** "Ripley: sin lectura desde el 24-12": la tienda rechaza al radar, así que lo que falta no es que no haya ofertas. */
+  function unreadLabel(s) {
+    const d = s.last_read_at ? new Date(s.last_read_at) : null;
+    return `${s.store_name}: sin lectura${d ? ` desde el ${d.getDate()}-${d.getMonth() + 1}` : ''}`;
+  }
+
+  async function loadUnreadStores() {
+    const health = await fetch('/api/store-health').then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (health && Array.isArray(health.unread)) state.unreadStores = health.unread;
+    return health;
+  }
+
   /** Resumen con un % elegido: cuántas anuncian las tiendas y cuántas de verdad bajaron. */
   function updateStoreSummary(visible) {
     const f = state.filters;
@@ -970,6 +983,8 @@
         `${num(flat)} ${flat === 1 ? 'lleva' : 'llevan'} días al mismo precio`
       ];
       if (partial && !f.stores.length) parts.push('elige una tienda para ver el resto');
+      const unread = state.unreadStores.filter(s => f.stores.includes(s.store_id));
+      if (unread.length) parts.push(unread.map(unreadLabel).join(' · '));
       summary.textContent = parts.join(' · ');
     }
     const empty = $('feed-empty');
@@ -1622,7 +1637,7 @@
     const [stats, status, health, rotation, feedback] = await Promise.all([
       fetch('/api/stats').then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch('/api/status').then(r => (r.ok ? r.json() : null)).catch(() => null),
-      fetch('/api/store-health').then(r => (r.ok ? r.json() : null)).catch(() => null),
+      loadUnreadStores(),
       fetch('/api/catalog/rotation').then(r => (r.ok ? r.json() : null)).catch(() => null),
       fetch('/api/feedback/stats').then(r => (r.ok ? r.json() : null)).catch(() => null)
     ]);
@@ -1658,6 +1673,17 @@
       } else {
         scan.innerHTML = '<dt>Radar</dt><dd>Sin respuesta del servidor</dd>';
       }
+    }
+
+    const ul = $('unread-stores');
+    if (ul && health) {
+      ul.hidden = !state.unreadStores.length;
+      ul.innerHTML = state.unreadStores.length ? `<strong>${state.unreadStores.length} tiendas sin lectura en el último día</strong>
+        <p class="muted small">Rechazan las lecturas automáticas o no entregan productos: aquí no verás sus ofertas nuevas.</p>
+        <p class="small">${escapeHtml(state.unreadStores.map(s => {
+          const d = s.last_read_at ? new Date(s.last_read_at) : null;
+          return d ? `${s.store_name} (${d.getDate()}-${d.getMonth() + 1})` : s.store_name;
+        }).join(', '))}</p>` : '';
     }
 
     const hl = $('store-health');
@@ -2560,6 +2586,7 @@
     loadStoreDirectory();
     // La vigencia inicial ya viene en /api/feed; esta primera consulta solo fija el punto de partida
     loadFeed().then(() => { fetchStatusChanges(); initWebSocket(); });
+    loadUnreadStores();
     loadWatchlist();
     // Respaldo cada 30 s solo si WS cayó y la pestaña está visible.
     setInterval(() => {

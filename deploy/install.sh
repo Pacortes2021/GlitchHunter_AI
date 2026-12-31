@@ -103,7 +103,7 @@ if [ "${NO_START:-0}" != "1" ]; then
   PORT="$(grep -E '^WEB_PORT=' "${ENV_FILE}" | tail -1 | cut -d= -f2 | tr -d ' "' || true)"
   PORT="${PORT:-8080}"
   log "Esperando a que el radar responda en el puerto ${PORT}…"
-  for _ in $(seq 1 60); do
+  for _ in $(seq 1 300); do   # con una base grande tarda ~4 min
     if curl -fsS "http://127.0.0.1:${PORT}/api/status" >/dev/null 2>&1; then
       READY=1; break
     fi
@@ -113,7 +113,7 @@ if [ "${NO_START:-0}" != "1" ]; then
     log "Radar funcionando ✅"
   else
     systemctl --no-pager status "${SERVICE_NAME}" | tail -20 || true
-    die "El radar no respondió en 2 minutos. Revisa: journalctl -u ${SERVICE_NAME} -n 100"
+    die "El radar no respondió en 10 minutos. Revisa: journalctl -u ${SERVICE_NAME} -n 100"
   fi
 fi
 
