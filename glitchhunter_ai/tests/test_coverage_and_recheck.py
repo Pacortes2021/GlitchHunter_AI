@@ -290,3 +290,43 @@ def test_unread_stores_are_listed(tmp_path, monkeypatch):
     server._UNREAD_CACHE.update(at=0.0, stores=[])
     assert "falabella" not in unread and unread["ripley"].startswith((now - timedelta(days=5)).strftime("%Y-%m-%d"))
     assert ("vans" in unread) == ("vans" in dr.DIRECT_STORES)
+
+
+# --- Productos agotados: su ficha queda sin precio, y eso no es un bloqueo --------------------------------------------
+PRODUCT_PAGE = '<h1>Polera Lacoste</h1><div class="product-info-main">{}</div>'
+PRICE = ('<div class="price-box"><span data-price-type="finalPrice" data-price-amount="9990"></span>'
+         '<span data-price-type="oldPrice" data-price-amount="29990"></span></div>')
+
+
+@pytest.mark.parametrize("response, gone, paused", [
+    (_response(text=PRODUCT_PAGE.format("Avísame cuando vuelva")), True, False),   # agotado: ficha sin precio
+    (_response(404), True, False),                                                  # retirado
+    (_response(text="<h1>Hombre</h1>" + PRICE), False, False),                      # la tienda envió a un listado
+    (_response(text="<h1>Volvemos pronto</h1>"), False, False),
+    (_response(500), False, False),
+    (_response(403), False, True),
+])
+def test_a_sold_out_page_does_not_pause_the_store(response, gone, paused):
+    client = MagicMock()
+    client.get.return_value = response
+    reader = DirectStoreReader(client=client)
+    assert reader.recheck_product("lacoste", "https://www.lacoste.cl/polera-tf8281") == (None, gone)
+    assert reader.backoff.is_paused("lacoste") is paused
+
+
+def test_rereading_closes_sold_out_offers_and_keeps_the_rest(pipeline):
+    pages = {"polera-agotada": PRODUCT_PAGE.format(""), "polera-vigente": PRODUCT_PAGE.format(PRICE)}
+    client = MagicMock()
+    client.get.side_effect = lambda url, **_k: _response(text=pages[url.rsplit("/", 1)[1]])
+    pipeline.direct_reader = DirectStoreReader(client=client)
+    lanes = ContinuousReader(pipeline, 1, 60, 180, 60, 900, store_filter=lambda s: s == "lacoste")
+    for slug in pages:
+        _published(pipeline.db, f"lacoste-{slug}", store="lacoste", hours=20)
+        with pipeline.db.get_connection() as conn:
+            conn.execute("UPDATE products SET url = ? WHERE id = ?;", (f"https://www.lacoste.cl/{slug}", f"lacoste-{slug}"))
+            conn.commit()
+    assert [lanes.run_recheck() for _ in range(3)] == [1, 1, 0]   # una petición por tienda y por turno
+    pipeline.db.refresh_feed_statuses()
+    assert _status(pipeline.db, "lacoste-polera-agotada") == ("expired", "out_of_stock")
+    assert _status(pipeline.db, "lacoste-polera-vigente") == ("active", None)
+    assert not pipeline.direct_reader.backoff.is_paused("lacoste")

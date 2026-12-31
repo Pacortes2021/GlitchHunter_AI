@@ -170,8 +170,11 @@ class ContinuousReader:
                 self.reader.queue_recheck(store_id, [r["url"] for r in pending])
                 continue
             for row in pending:
-                item = self.reader.fetch_product(store_id, row["url"])
-                if item is not None:
+                item, gone = self.reader.recheck_product(store_id, row["url"])
+                if gone and not self._recheck_provider:
+                    self.pipeline.db.mark_out_of_stock([row["product_id"]])
+                    done += 1
+                elif item is not None:
                     self._process(store_id, [item])
                     done += 1
         return done
