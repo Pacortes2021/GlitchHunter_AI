@@ -609,15 +609,18 @@ def test_big_store_hot_lane_rotates_discount_sections():
 
     reader._listing = fake_listing
 
-    # Falabella: en cada turno, mayores descuentos; además, sus secciones y, cada tres turnos, lo más barato
-    for _ in range(3):
+    # Falabella: en cada turno, una página de mayores descuentos y otra que alterna entre sus secciones, todo lo que
+    # tiene 70% o más en los demás departamentos y lo más barato. Siempre dos peticiones.
+    for _ in range(4):
         reader.fetch_hot("falabella")
     fal_urls = [u for s, u, _, _ in seen if s == "falabella"]
-    assert len(fal_urls) == 6
+    assert len(fal_urls) == 8
     assert "/Tecnologia?" in fal_urls[0] and "discount=70%25" in fal_urls[0]
     assert "/Smartphones?" in fal_urls[1] and "discount=30%25" in fal_urls[1]
     assert "/Electrohogar?" in fal_urls[2]   # la página anterior venía incompleta: pasa a la sección siguiente
+    assert "/Mujer?" in fal_urls[3] and "discount=70%25" in fal_urls[3] and "sellerId" not in fal_urls[3]
     assert "/Smart-TV?" in fal_urls[5] and "asc" in fal_urls[5]
+    assert "/Hombre?" in fal_urls[7]
 
     seen.clear()
     for _ in range(12):
