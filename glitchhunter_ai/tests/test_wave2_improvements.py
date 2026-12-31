@@ -118,6 +118,11 @@ def test_feed_diversifies_active_glitches_and_filters_verified_only(tmp_path, mo
         title="Smart TV LG OLED C4 55", category="televisores",
         current_price=299990, normal_price=1099990, url="https://www.paris.cl/tv-123456.html",
     ))
+    # El respaldo se comprueba con el historial, no con lo que diga la publicación
+    with db.get_connection() as conn:
+        conn.executemany(
+            "INSERT INTO price_history (product_id, price, timestamp) VALUES ('paris-oled-g', 1099990, datetime('now', ?));",
+            [("-6 days",), ("-4 days",), ("-2 days",)])
     db.publish_feed_offer(
         kind="glitch", product_id="paris-oled-g", store_id="paris", best_price=299990, discount_pct=72.7,
         payload={

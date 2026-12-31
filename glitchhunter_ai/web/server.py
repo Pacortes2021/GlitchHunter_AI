@@ -74,7 +74,7 @@ from glitchhunter_ai.core.best_deals import BestDealsCurator
 from glitchhunter_ai.core.continuous_reader import ContinuousReader
 from glitchhunter_ai.core.forwarder import Forwarder
 from glitchhunter_ai.core.live_search import LiveSearch
-from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline, PipelineBusyError
+from glitchhunter_ai.core.pipeline import MAJOR_RETAIL_STORES, GlitchHuntingPipeline, PipelineBusyError
 from glitchhunter_ai.core.price_signals import _is_retail_price_point, active_event, is_odd_price, parse_event_windows, risk_tier, price_lag_label
 from glitchhunter_ai.core.store_health import global_store_health
 from glitchhunter_ai.notifications.telegram_bot import TelegramAlertDispatcher
@@ -744,10 +744,13 @@ def _before_source(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[
 
 def _real_discount(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """
-    Rebaja contra el precio habitual que vimos antes de publicar (None sin historial suficiente). `store_*` es lo
-    que declara la tienda, solo si difiere: en las bajas contra historial el "antes" guardado ya es el habitual.
+    Rebaja contra el precio habitual que vimos antes de publicar o, si lo que la respalda es el mercado, contra la
+    otra tienda más barata (None sin ninguna de las dos). `source` dice cuál. `store_*` es lo que declara la tienda, solo si difiere: en las bajas contra historial el "antes" guardado ya es el habitual.
     """
     ref, best = post.get("real_reference"), float(post.get("best_price") or 0)
+    source = "habitual"
+    if post.get("backing") == "mercado" and post.get("backing_price"):   # el historial solo no la respalda
+        ref, source = {"price": post["backing_price"], "days": 0}, "mercado"
     if not ref or best <= 0:
         return None
     price = float(ref["price"])
@@ -757,6 +760,7 @@ def _real_discount(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[
         and _before_source(post, product, verdict) == "tienda"
     )
     return {
+        "source": source,
         "reference": price,
         "days": ref["days"],
         "discount_pct": round(max(0.0, (price - best) / price * 100.0), 2),
@@ -764,6 +768,18 @@ def _real_discount(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[
         "store_before": store_before if differs else None,
         "store_discount_pct": round((store_before - best) / store_before * 100.0, 2) if differs else None,
     }
+
+
+def _group_key(post: Dict[str, Any], product: Dict[str, Any]) -> str:
+    """
+    Publicaciones que la portada junta en una: la misma línea de productos en una tienda grande (marca, o las dos
+    primeras palabras del título) y todo lo de una tienda chica, que suele rebajar su colección completa de una vez.
+    """
+    store = str(post["store_id"])
+    if store not in MAJOR_RETAIL_STORES:
+        return store
+    line = product.get("brand") or " ".join(re.findall(r"\w+", str(product.get("title") or ""))[:2])
+    return f"{store}|{str(line).lower()}"
 
 
 def format_feed_post(
@@ -835,7 +851,8 @@ def format_feed_post(
     card["real_discount"] = _real_discount(post, product, verdict)
     if card["real_discount"]:
         real = card["real_discount"]
-        verdict["baseline_30d"] = real["reference"]
+        if real["source"] == "habitual":
+            verdict["baseline_30d"] = real["reference"]
         verdict["verified_drop"] = real["discount_pct"] >= 8
         if real["reference"] < best_val * 5:
             verdict["is_missing_zero"] = False
@@ -843,6 +860,19 @@ def format_feed_post(
     else:
         discount = verdict.get("discount_percentage", post.get("discount_pct"))
     card["verdict"] = verdict
+    card["backing"] = (
+        {"source": post["backing"], "price": post.get("backing_price"), "count": post.get("backing_count")}
+        if post.get("backing") else None
+    )
+    card["group_key"] = _group_key(post, product)
+    card["previous_low"] = payload.get("previous_low")
+    card["usual_price"] = (post.get("real_reference") or {}).get("price")
+    card["was_error"] = bool(payload.get("was_error"))
+    # Paris entrega el % de rebaja y no el precio anterior: el lector lo calcula (los precios reales terminan en 90)
+    card["before_estimated"] = bool(
+        post["store_id"] == "paris" and card["before_source"] == "tienda"
+        and round(float(product.get("normal_price") or 0)) % 100 != 90
+    )
     card["risk_tier"] = risk_tier(discount)
     card["odd_price"] = is_odd_price(post.get("best_price"), post.get("store_id"))
     card["status"] = post.get("status") or "active"
@@ -886,17 +916,11 @@ async def get_feed(
             verified_only=verified_only,
             active_only=active_only,
             before_id=before_id,
-            diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list and not verified_only),
+            diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list),
         )
         wl_entries = db.get_watchlist_entries()
         db.attach_real_references(posts)
-        cards = [format_feed_post(p, watchlist_entries=wl_entries) for p in posts]
-        if verified_only:
-            cards = [
-                c for c in cards
-                if bool((c.get("verdict") or {}).get("verified_drop")) or int(c.get("market_stores_count") or 0) >= 2
-            ]
-        return _attach_feedback_votes(cards)
+        return _attach_feedback_votes([format_feed_post(p, watchlist_entries=wl_entries) for p in posts])
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _load)

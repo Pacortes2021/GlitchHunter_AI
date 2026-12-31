@@ -15,7 +15,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, Iterable, Iterator, List, Optional
 
 from rich.console import Console
@@ -129,6 +129,7 @@ COLOR_VARIANT_SUFFIX_RE = re.compile(
 )
 
 
+REPOST_CHECK_SECONDS = 600.0   # cada cuánto se buscan bajas que ya se publicaron y volvieron
 MAJOR_RETAIL_STORES = {
     "falabella", "paris", "ripley", "lider", "mercadolibre", "pcfactory",
     "sodimac", "abc", "jumbo", "santaisabel", "winpy", "hp", "sony",
@@ -345,8 +346,9 @@ class GlitchHuntingPipeline:
         self._thread_state = threading.local()
         self.last_direct_scan_skipped = False   # True si el último escaneo directo se omitió por otro en curso
         self.is_scanning = False
-        self._rejected_deals: OrderedDict = OrderedDict()   # (product_id, precio) rechazados (acotado a 5000)
-        self._rejected_deals_max = 5000
+        self._rejected_deals: OrderedDict = OrderedDict()   # (product_id, precio) rechazados -> hasta cuándo
+        self._next_repost_check = 0.0
+        self._rejected_deals_max = 60000   # con menos, los rechazados se olvidan y vuelven a ocupar los cupos
         self.forwarder = None   # core/forwarder.Forwarder: envía cada lectura a otro radar (FORWARD_TO_URL)
         self.forward_only = bool(forward_only)
         self._forward_seen_prices: Dict[str, float] = {}
@@ -1205,7 +1207,7 @@ class GlitchHuntingPipeline:
 
     def refresh_feed_statuses(self) -> int:
         """Marca como expiradas (o reactiva) las publicaciones del canal según el último precio visto."""
-        from glitchhunter_ai.config import FEED_NOT_SEEN_HOURS
+        from glitchhunter_ai.config import FEED_MAX_AGE_DAYS, FEED_NOT_SEEN_HOURS
 
         try:
             if not self.db.get_state("weak_errors_demoted_v1"):
@@ -1214,7 +1216,14 @@ class GlitchHuntingPipeline:
         except Exception as exc:
             logger.warning(f"No se pudieron revisar los errores ya publicados: {exc}")
         try:
-            changed = self.db.refresh_feed_statuses(not_seen_hours=FEED_NOT_SEEN_HOURS)
+            retired = self.retire_old_errors()
+            if retired:
+                logger.info(f"🏷️ [Canal] {retired} error(es) de precio antiguos pasaron a liquidación.")
+            self.db.review_missing_backing(limit=1000)   # por partes: cada pasada ocupa el cerrojo de procesamiento
+        except Exception as exc:
+            logger.warning(f"No se pudieron revisar errores antiguos o respaldos: {exc}")
+        try:
+            changed = self.db.refresh_feed_statuses(not_seen_hours=FEED_NOT_SEEN_HOURS, max_age_days=FEED_MAX_AGE_DAYS)
         except Exception as exc:
             logger.warning(f"No se pudo revisar la vigencia de las publicaciones: {exc}")
             return 0
@@ -1389,9 +1398,10 @@ class GlitchHuntingPipeline:
     def _publish_real_drop(self, product: ProductItem, baseline_price: Optional[float], market: Optional[Any]) -> None:
         """
         Publica en el canal una baja real que no llega a error de precio: 30%+ bajo su precio habitual en
-        nuestro historial, o bajo la mediana de 3 o más tiendas. El "antes" es ese precio real, no el tachado.
+        nuestro historial, o bastante bajo la más barata de 3 o más tiendas. El "antes" es ese precio real, no el
+        tachado.
         """
-        from glitchhunter_ai.config import REAL_DROP_MIN_DISCOUNT, REAL_DROP_MIN_SAVINGS_CLP
+        from glitchhunter_ai.config import BACKED_MIN_DISCOUNT, REAL_DROP_MIN_DISCOUNT, REAL_DROP_MIN_SAVINGS_CLP
 
         best = product.best_price
         if product.id.startswith("test-") or getattr(product, "is_mock", False):
@@ -1399,7 +1409,10 @@ class GlitchHuntingPipeline:
         if baseline_price and best <= baseline_price * (1 - REAL_DROP_MIN_DISCOUNT / 100.0):
             reference, source = float(baseline_price), "historial_30d"
         elif market is not None and market.stores_count >= 3:
-            reference, source = float(market.median_price), "mercado"
+            # Contra la más barata, no la mediana: si otra tienda lo vende casi igual, no es una oferta
+            reference, source = float(market.cheapest_price or market.median_price), "mercado"
+            if best > reference * (1 - BACKED_MIN_DISCOUNT / 100.0):
+                return
         else:
             return
         savings = reference - best
@@ -1408,7 +1421,7 @@ class GlitchHuntingPipeline:
         discount = savings / reference * 100.0
         label = (
             f"Bajó {discount:.0f}% respecto de su precio habitual" if source == "historial_30d"
-            else f"{discount:.0f}% más barato que {market.stores_count} tiendas"
+            else f"{discount:.0f}% más barato que la más barata de {market.stores_count} tiendas"
         )
         shown = product.model_copy(update={"normal_price": reference})
         row = self._build_deal_payload(
@@ -1470,23 +1483,48 @@ class GlitchHuntingPipeline:
                 continue
             if best <= 0 or _is_strong_error(best, reference, source):
                 continue
-            savings = max(0.0, reference - best)
-            discount = savings / reference * 100.0 if reference > 0 else 0.0
-            row = {k: product.get(k) for k in (
-                "store_id", "title", "brand", "seller", "category", "url", "image_url", "current_price", "card_price", "source",
-            )}
-            row.update({k: verdict[k] for k in (
-                "verified_drop", "evidence_source", "evidence_label", "baseline_30d", "baseline_90d", "min_90d", "history_days",
-            ) if verdict.get(k) is not None})
-            row.update({
-                "product_id": post["product_id"], "normal_price": reference,
-                "discount_pct": round(discount, 1), "savings_clp": round(savings, 0),
-                "price_seen_at": product.get("timestamp"),
-            })
-            demoted.append({"id": post["id"], "discount_pct": discount, "payload": row})
+            demoted.append(self._error_as_deal(post, reference))
         self.db.demote_feed_glitches(demoted)
         self.db.withdraw_feed_offers(false_errors)
         return {"ofertas": len(demoted), "retirados": len(false_errors)}
+
+    @staticmethod
+    def _error_as_deal(post: Dict[str, Any], reference: float, **extra: Any) -> Dict[str, Any]:
+        """Una publicación de error de precio, con el formato de una oferta (para demote_feed_glitches)."""
+        payload = post.get("payload") or {}
+        product, verdict = payload.get("product") or {}, payload.get("verdict") or {}
+        savings = max(0.0, reference - float(post.get("best_price") or 0))
+        discount = savings / reference * 100.0 if reference > 0 else 0.0
+        row = {k: product.get(k) for k in (
+            "store_id", "title", "brand", "seller", "category", "url", "image_url", "current_price", "card_price", "source",
+        )}
+        row.update({k: verdict[k] for k in (
+            "verified_drop", "evidence_source", "evidence_label", "baseline_30d", "baseline_90d", "min_90d", "history_days",
+        ) if verdict.get(k) is not None})
+        row.update({
+            "product_id": post["product_id"], "normal_price": reference,
+            "discount_pct": round(discount, 1), "savings_clp": round(savings, 0),
+            "price_seen_at": product.get("timestamp"), **extra,
+        })
+        return {"id": post["id"], "discount_pct": discount, "payload": row}
+
+    def retire_old_errors(self) -> int:
+        """Pasa a oferta ("liquidación") los errores de precio que siguen publicados tras ERROR_MAX_AGE_HOURS."""
+        from glitchhunter_ai.config import ERROR_MAX_AGE_HOURS
+
+        cutoff = (datetime.now(timezone.utc) - timedelta(hours=ERROR_MAX_AGE_HOURS)).isoformat()
+        rows = []
+        for post in self.db.get_feed(limit=1_000_000, kind="glitch"):
+            if str(post["received_at"]) >= cutoff:
+                continue
+            payload = post.get("payload") or {}
+            verdict = payload.get("verdict") or {}
+            reference = float(
+                verdict.get("baseline_30d") or payload.get("market_median_price")
+                or (payload.get("product") or {}).get("normal_price") or 0
+            )
+            rows.append(self._error_as_deal(post, reference, was_error=True))
+        return self.db.demote_feed_glitches(rows) if rows else 0
 
     def _publish_unverified_as_deal(self, product: ProductItem, discount_pct: float, savings_clp: float) -> None:
         """Publica como 'Oferta' un descuento ≥65% sin evidencia independiente (si pasa el filtro de calidad)."""
@@ -1601,8 +1639,48 @@ class GlitchHuntingPipeline:
                 return term
         return None
 
-    def _remember_rejected_deal(self, key: tuple) -> None:
-        self._rejected_deals[key] = None
+    @staticmethod
+    def _deal_key(row: Dict[str, Any]) -> tuple:
+        current, card = float(row.get("current_price") or 0.0), row.get("card_price")
+        best = float(card) if card and 0 < float(card) < current else current
+        return (str(row.get("product_id")), round(best))
+
+    def _is_rejected_deal(self, key: tuple) -> bool:
+        return time.monotonic() < self._rejected_deals.get(key, 0.0)
+
+    def _confirmed_small_store_deals(self, rows: List[Dict[str, Any]], budget: int = 400) -> List[Dict[str, Any]]:
+        """
+        Las candidatas que aún esperan revisión. Las tiendas chicas de ropa, hogar y similares anuncian miles de
+        rebajas permanentes: de ellas solo pasan las que nuestro historial confirma. Así una baja real no queda
+        detrás de cientos que nunca se van a publicar. Se revisan hasta `budget` por pasada.
+        """
+        out: List[Dict[str, Any]] = []
+        for row in rows:
+            key = self._deal_key(row)
+            if self._is_rejected_deal(key):
+                continue
+            title = str(row.get("title") or "")
+            if (
+                str(row.get("store_id") or "").lower() not in MAJOR_RETAIL_STORES
+                and classify_category(title) in NON_TECH_CATEGORIES
+                and str(row.get("product_id")) not in self._in_progress
+            ):
+                if budget <= 0:
+                    continue
+                budget -= 1
+                best = float(key[1])
+                if not self._is_publishable_deal(row, best):
+                    self._remember_rejected_deal(key)
+                    continue
+                if not self.db.find_backing(key[0], str(row.get("store_id")), title, best, use_market=False):
+                    self._remember_rejected_deal(key, hours=12)   # el historial puede confirmarla más adelante
+                    continue
+            out.append(row)
+        return out
+
+    def _remember_rejected_deal(self, key: tuple, hours: float = 24.0) -> None:
+        self._rejected_deals.pop(key, None)
+        self._rejected_deals[key] = time.monotonic() + hours * 3600.0
         if len(self._rejected_deals) > self._rejected_deals_max:
             self._rejected_deals.popitem(last=False)
 
@@ -1625,6 +1703,10 @@ class GlitchHuntingPipeline:
         )
 
         published = 0
+        # Las bajas repetidas se buscan cada REPOST_CHECK_SECONDS: esa consulta revisa además el historial
+        reposts = time.monotonic() >= self._next_repost_check
+        if reposts:
+            self._next_repost_check = time.monotonic() + REPOST_CHECK_SECONDS
         try:
             rows = self.db.get_commercial_deals(
                 min_discount=min_discount,
@@ -1633,6 +1715,7 @@ class GlitchHuntingPipeline:
                 max_age_hours=DEAL_MAX_AGE_HOURS,
                 min_savings=DEAL_MIN_SAVINGS_CLP,
                 unpublished_only=True,
+                include_reposts=reposts,
             )
             # Segunda pasada: Apple y la watchlist desde un descuento menor (DEAL_PRIORITY_MIN_DISCOUNT)
             terms = self._priority_terms()
@@ -1645,6 +1728,7 @@ class GlitchHuntingPipeline:
                     max_age_hours=DEAL_MAX_AGE_HOURS,
                     min_savings=DEAL_MIN_SAVINGS_CLP,
                     unpublished_only=True,
+                    include_reposts=reposts,
                     title_terms=terms,
                 )
                 priority_rows = [r for r in priority if self._priority_match(str(r.get("title") or ""), terms)]
@@ -1658,6 +1742,7 @@ class GlitchHuntingPipeline:
                     max_age_hours=DEAL_MAX_AGE_HOURS,
                     min_savings=max(DEAL_MIN_SAVINGS_CLP, DEAL_TECH_MIN_SAVINGS_CLP),
                     unpublished_only=True,
+                    include_reposts=reposts,
                 )
                 for r in raw_tech:
                     title_s = str(r.get("title") or "")
@@ -1676,12 +1761,13 @@ class GlitchHuntingPipeline:
                         max_age_hours=DEAL_MAX_AGE_HOURS,
                         min_savings=max(DEAL_MIN_SAVINGS_CLP, DEAL_REAL_PRICE_MIN_SAVINGS_CLP),
                         unpublished_only=True,
+                        include_reposts=reposts,
                     )
             # Primero prioridad (Apple/watchlist), luego >=40% intercalado por tienda, luego tech 25%–39% intercalado
             seen_pids: set = set()
             combined: List[Dict[str, Any]] = []
-            interleaved_rows = _interleave_by_store(list(rows))
-            interleaved_tech = _interleave_by_store(tech_rows)
+            interleaved_rows = _interleave_by_store(self._confirmed_small_store_deals(list(rows)))
+            interleaved_tech = _interleave_by_store(self._confirmed_small_store_deals(tech_rows))
             for r in (priority_rows + interleaved_rows + interleaved_tech):
                 pid = str(r.get("product_id") or "")
                 if pid and pid not in seen_pids:
@@ -1707,10 +1793,10 @@ class GlitchHuntingPipeline:
                 current = float(row.get("current_price") or 0.0)
                 card = row.get("card_price")
                 best = float(card) if card and 0 < float(card) < current else current
-                # Los rechazados por el filtro de calidad (accesorios, reacondicionados…) no se reevalúan
+                # Los rechazados por el filtro de calidad (accesorios, reacondicionados…) no se reevalúan pronto
                 # a este precio: si no, ocuparían siempre los primeros cupos de cada pasada.
-                key = (str(row.get("product_id")), round(best))
-                if key in self._rejected_deals:
+                key = self._deal_key(row)
+                if self._is_rejected_deal(key):
                     continue
                 if checked >= DEAL_PUBLISH_BATCH:
                     break
@@ -1746,6 +1832,8 @@ class GlitchHuntingPipeline:
                 )
                 if post_id:
                     published += 1
+                else:
+                    self._remember_rejected_deal(key, hours=6)   # ya publicada: no vuelve a ocupar un cupo
         except Exception as exc:
             logger.warning(f"No se pudieron publicar las ofertas en el canal: {exc}")
 

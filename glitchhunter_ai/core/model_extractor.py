@@ -94,8 +94,15 @@ _BUNDLE_RE = re.compile(r"\b(?:kit|pack|combo|set)\b|\s\+\s", re.IGNORECASE)
 _SCREEN_RE = re.compile(r"\b(\d{2}(?:[.,]\d)?)\s*(?:\"|”|“|″|''|’’|´´|pulgadas?\b|pulg\b|inch\b)", re.IGNORECASE)
 _LEADING_SIZE_RE = re.compile(r"^\s*(?:(?:smart|tv|led|qled|oled|monitor|televisor|gamer|uhd|4k)\s+)*(\d{2})\s", re.IGNORECASE)
 _SCREEN_PRODUCT_RE = re.compile(r"\b(?:tv|televisor|smart\s*tv|monitor|qled|oled|uhd)\b", re.IGNORECASE)
-_CAPACITY_RE = re.compile(r"\b(\d{1,4}(?:[.,]\d)?)\s*(GB|TB)\b", re.IGNORECASE)
+# "1.92TB" (y "1.92T", sin la B) son 1.920 GB; "1.024 GB" lleva separador de miles
+_CAPACITY_RE = re.compile(r"(?<![\d.,])(?:(\d[.,]\d{3}|\d{1,4}(?:[.,]\d{1,2})?)\s*(GB|TB)|(\d[.,]\d{1,2})\s*(T))\b", re.IGNORECASE)
 _LITERS_RE = re.compile(r"\b(\d{2,3})\s*(?:L|lts?|litros)\b", re.IGNORECASE)
+
+
+def _capacity_gb(number: str, unit: str) -> float:
+    if re.fullmatch(r"\d[.,]\d{3}", number):
+        return float(re.sub(r"[.,]", "", number))
+    return float(number.replace(",", ".")) * (1000 if unit.upper().startswith("T") else 1)
 
 
 def product_specs(title: str) -> Dict[str, Any]:
@@ -105,7 +112,7 @@ def product_specs(title: str) -> Dict[str, Any]:
     if _SCREEN_PRODUCT_RE.search(t):
         m = _SCREEN_RE.search(t) or _LEADING_SIZE_RE.search(t)
         screen = round(float(m.group(1).replace(",", "."))) if m else None
-    sizes = [float(n.replace(",", ".")) * (1000 if u.upper() == "TB" else 1) for n, u in _CAPACITY_RE.findall(t)]
+    sizes = [_capacity_gb(a or b, u or v) for a, u, b, v in _CAPACITY_RE.findall(t)]
     liters = _LITERS_RE.search(t)
     return {
         "screen": screen,

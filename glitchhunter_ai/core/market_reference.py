@@ -131,6 +131,7 @@ class MarketReferenceResult:
     is_market_anomaly: bool  # True si el precio actual es >= 40% menor a la mediana del mercado
     is_fake_inflation: bool  # True si el precio normal de la tienda es > 1.8x la mediana
     sample_stores: List[str]
+    cheapest_price: Optional[float] = None   # la otra tienda más barata
 
 
 class MarketReferenceService:
@@ -196,6 +197,7 @@ class MarketReferenceService:
                     match_method="solotodo",
                     matched_model=model_code,
                     ttl_hours=self.cache_ttl_hours,
+                    cheapest_price=solotodo_data.get("cheapest_price"),
                 )
             logger.info(
                 "🌐 [SoloTodo Benchmark] %s: Mediana $%s CLP (%d tiendas, %.0f ms)",
@@ -218,6 +220,7 @@ class MarketReferenceService:
                     match_method="model_code",
                     matched_model=model_code,
                     ttl_hours=self.cache_ttl_hours,
+                    cheapest_price=local_data.get("cheapest_price"),
                 )
                 logger.info(
                     "🌐 [Local Model Benchmark] %s: Mediana $%s CLP (%d tiendas)",
@@ -277,6 +280,7 @@ class MarketReferenceService:
             match_method=method,
             matched_model=model_code,
             ttl_hours=self.cache_ttl_hours if method == "solotodo" else 2.0,
+            cheapest_price=data.get("cheapest_price"),
         )
         return self._build_result(product, {**data, "match_method": method}, model_code)
 
@@ -369,6 +373,7 @@ class MarketReferenceService:
 
             return {
                 "median_price": reference_price(offers),
+                "cheapest_price": min(offers),
                 "median_normal_price": statistics.median(normals) if normals else None,
                 "stores_count": len(store_prices),
                 "sample_stores": list(store_prices.keys()),
@@ -409,6 +414,7 @@ class MarketReferenceService:
             is_market_anomaly=is_market_anomaly,
             is_fake_inflation=is_fake_inflation,
             sample_stores=data.get("sample_stores", []),
+            cheapest_price=float(data["cheapest_price"]) if data.get("cheapest_price") else None,
         )
 
 
