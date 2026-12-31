@@ -227,6 +227,7 @@ button { cursor: pointer; }
 .link-btn:hover { text-decoration: underline; }
 .filter-group { border: 0; padding: 0; margin: 12px 0 0; min-width: 0; }
 .filter-group legend { font-size: 12px; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; margin-bottom: 6px; padding: 0; }
+.filter-hint { margin: 6px 0 0; font-size: 12px; color: var(--muted); }
 .segmented { display: flex; flex-wrap: wrap; gap: 4px; background: var(--surface-2); padding: 3px; border-radius: 10px; }
 .seg-btn {
   flex: 1 1 auto; border: 0; background: transparent; padding: 7px 6px; border-radius: 8px;
@@ -381,12 +382,16 @@ button { cursor: pointer; }
 @media (max-width: 900px) {
   .btn-label, .brand-sub { display: none; }
 }
+@media (max-width: 620px) {
+  /* No caben junto a los botones: quedan el logo y el punto de estado; el texto sigue para lectores de pantalla */
+  .brand-text, .live-pill #live-status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+  .live-pill { padding: 6px; }
+}
 @media (max-width: 520px) {
   body { font-size: 14px; }
   .search-kbd { display: none; }
   .post-deal { grid-column: 1 / -1; margin-top: 0; }
-  .live-pill { padding: 3px 7px; }
-  .brand-text h1 { font-size: 16px; }
+  .tags > * { max-width: 100%; white-space: normal; }
   .brand-logo { width: 34px; height: 34px; font-size: 18px; }
   .icon-btn { min-width: 40px; padding: 0 8px; }
   .topbar-inner { padding: 8px 12px; }
@@ -400,10 +405,10 @@ button { cursor: pointer; }
   .sort select { width: 100%; }
 }
 @media (max-width: 420px) {
-  .live-pill { padding: 6px; }
-  .live-pill #live-status-text { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
   .icon-btn { min-width: 38px; padding: 0 6px; }
   .topbar-actions { gap: 0; }
+  .brand { gap: 4px; }
+  .live-pill { padding: 3px; }
 }
 
 /* ---------- Vacío y carga ---------- */

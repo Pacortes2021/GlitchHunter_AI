@@ -415,6 +415,39 @@ TOP_DISCOUNT_SECTIONS: Dict[str, tuple] = {
 }
 LISTING_FULL_PAGE = 40   # con menos productos es la última página de la sección
 
+# Todo lo que la tienda anuncia con 70% o más, de cualquier vendedor, departamento por departamento (~55 páginas,
+# una cada dos turnos). Es lo que ve quien filtra por descuento en la tienda. Tecnología y Electrohogar van arriba.
+BIG_DISCOUNT_SECTIONS: Dict[str, tuple] = {
+    "falabella": tuple(
+        (category, f"{_FAL}{path}?{_discount_filter(70)}{_FALABELLA_DESC}", 20)
+        for category, path in (
+            ("vestuario", "cat7330051/Mujer"),
+            ("vestuario", "cat7450065/Hombre"),
+            ("vestuario", "cat5620004/Moda-Infantil"),
+            ("vestuario", "CATG36089/Calzado-y-zapatillas"),
+            ("vestuario", "CATG36391/Accesorios-Moda"),
+            ("hogar", "cat2026/Decoracion-e-iluminacion"),
+            ("hogar", "cat1005/Dormitorio"),
+            ("hogar", "cat1008/Muebles"),
+            ("hogar", "cat16610015/Living---Sala-de-Estar"),
+            ("hogar", "cat2060/Menaje-Cocina"),
+            ("hogar", "cat2061/Menaje-Comedor"),
+            ("hogar", "cat01/Cocina-y-Bano"),
+            ("hogar", "CATG10139/Organizacion"),
+            ("hogar", "CATG10503/Terrazas"),
+            (OTHER_CATEGORY, "cat14680031/Juguetes"),
+            (OTHER_CATEGORY, "cat690191/Coches-y-Sillas"),
+            (OTHER_CATEGORY, "cat9440008/Cuidado-Capilar"),
+            (OTHER_CATEGORY, "cat3214/Cuidado-del-Rostro"),
+            (OTHER_CATEGORY, "cat690199/Maquillaje"),
+            (OTHER_CATEGORY, "cat2069/Perfumes"),
+            ("deportes", "cat2036/Fitness"),
+            ("deportes", "cat7280237/Ciclismo"),
+            ("deportes", "cat6930448/Camping"),
+        )
+    ),
+}
+
 PARIS_CNSTRC_BASE = "https://ac.cnstrc.com/browse/group_id"
 PARIS_CNSTRC_KEY = "key_8pjkPsSkEsJHKgxR"
 PARIS_CNSTRC_STOCK_COMUNAS = (
@@ -450,6 +483,10 @@ PARIS_CNSTRC_CATEGORY_GROUPS: Dict[str, str] = {
     "deportes": "deportes",
     "vestuario": "Outlet",
 }
+
+# Todo el catálogo de Paris por tramo de descuento: 70% o más (~22 páginas) y, una vez de cada tres, 60% a 70%
+PARIS_CNSTRC_ROOT = "ecommerce-root"
+PARIS_DISCOUNT_BANDS = (("70", "inf"), ("60", "70"))
 
 # Tiendas con carril rápido (una petición a sus ofertas en cada turno corto)
 HOT_LANE_STORES = (
@@ -1517,7 +1554,7 @@ def parse_paris_cnstrc_products(data: Dict[str, Any], category_hint: str = "tecn
             disc = float(d.get("discountPercentage") or 0.0)
         except (TypeError, ValueError):
             disc = 0.0
-        if 0.0 < disc <= 92.0:
+        if 0.0 < disc < 100.0:   # 100 es un dato malo de la tienda (el producto tiene precio)
             normal = float(round(current / (1.0 - disc / 100.0), -1))
         else:
             normal = current
@@ -1586,6 +1623,8 @@ class DirectStoreReader:
         self._big_hot_cursor: Dict[str, tuple] = {}
         self._cheapest_cursor: Dict[str, int] = {}
         self._top_cursor: Dict[str, tuple] = {}
+        self._big_discount_cursor: Dict[str, tuple] = {}
+        self._paris_band_page: Dict[tuple, int] = {}
         self._hot_turn: Dict[str, int] = {}
         self._category_cursor: Dict[tuple, int] = {}
         self._category_prev_ids: Dict[tuple, set] = {}
@@ -2150,6 +2189,7 @@ class DirectStoreReader:
         sort_by: str = "best-discount",
         only_1p: bool = False,
         sort_order: str = "descending",
+        discount_band: Optional[Tuple[str, str]] = None,
     ) -> List[ProductItem]:
         """Consulta el backend Constructor.io de Paris (100 productos en stock por página)."""
         if self.backoff.is_paused("paris"):
@@ -2165,6 +2205,8 @@ class DirectStoreReader:
             params.append(("filters[stockLevelForServiceableComunas]", comuna))
         if only_1p:
             params.append(("filters[sellers]", "Paris"))
+        if discount_band:
+            params.append(("filters[discountPercentage]", '"%s"-"%s"' % discount_band))
         qs = urllib.parse.urlencode(params)
         url = f"{PARIS_CNSTRC_BASE}/{urllib.parse.quote(group_id)}?{qs}"
         try:
@@ -2234,32 +2276,56 @@ class DirectStoreReader:
             return self._paris_cnstrc_query(target, cat_hint, sort_by="price", sort_order="ascending", only_1p=True)
         return self._listing(store_id, STORE_BASE[store_id] + target, cat_hint, tolerant=True)
 
-    def _top_discount_slice(self, store_id: str) -> List[ProductItem]:
-        """Siguiente página de los mayores descuentos por departamento de la tienda."""
-        sections = TOP_DISCOUNT_SECTIONS[store_id]
-        idx, page = self._top_cursor.get(store_id, (0, 1))
+    def _next_section_page(self, store_id: str, sections: tuple, cursor: Dict[str, tuple]) -> List[ProductItem]:
+        """Siguiente página de una lista de secciones (categoría, ruta, páginas), recordando por dónde va."""
+        idx, page = cursor.get(store_id, (0, 1))
         cat_hint, path, max_pages = sections[idx % len(sections)]
         url = self._paginated_listing_url(store_id, STORE_BASE[store_id] + path, page)
         items = self._listing(store_id, url, cat_hint, tolerant=True)
         if len(items) >= LISTING_FULL_PAGE and page < max_pages:
-            self._top_cursor[store_id] = (idx, page + 1)
+            cursor[store_id] = (idx, page + 1)
         else:
-            self._top_cursor[store_id] = ((idx + 1) % len(sections), 1)
+            cursor[store_id] = ((idx + 1) % len(sections), 1)
+        return items
+
+    def _top_discount_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguiente página de los mayores descuentos por departamento de la tienda."""
+        return self._next_section_page(store_id, TOP_DISCOUNT_SECTIONS[store_id], self._top_cursor)
+
+    def _big_discount_slice(self, store_id: str) -> List[ProductItem]:
+        """Siguiente página de todo lo que la tienda anuncia con gran descuento, en cualquier departamento."""
+        if self.backoff.is_paused(store_id):
+            return []
+        if store_id in BIG_DISCOUNT_SECTIONS:
+            return self._next_section_page(store_id, BIG_DISCOUNT_SECTIONS[store_id], self._big_discount_cursor)
+        if store_id != "paris" or not self._use_paris_cnstrc():
+            return []
+        turn = self._big_discount_cursor.get("paris", (0,))[0]
+        self._big_discount_cursor["paris"] = (turn + 1,)
+        band = PARIS_DISCOUNT_BANDS[1 if turn % 3 == 2 else 0]
+        page = self._paris_band_page.get(band, 1)
+        items = self._paris_cnstrc_query(PARIS_CNSTRC_ROOT, OTHER_CATEGORY, page=page, discount_band=band)
+        self._paris_band_page[band] = page + 1 if items else 1
         return items
 
     def fetch_hot(self, store_id: str) -> List[ProductItem]:
         """Carril rápido: una petición a lo que más cambia (mejor descuento u ofertas) de la tienda."""
         if store_id in BIG_STORE_HOT_SECTIONS:
+            # Siempre dos peticiones por turno: con más, Falabella llega a bloquear la lectura
+            turn = self._hot_turn.get(store_id, 0)
+            self._hot_turn[store_id] = turn + 1
             if store_id in TOP_DISCOUNT_SECTIONS:
-                # Mismas dos peticiones por turno: mayores descuentos, y las demás secciones alternadas
                 items = self._top_discount_slice(store_id)
-                turn = self._hot_turn.get(store_id, 0)
-                self._hot_turn[store_id] = turn + 1
-                cheapest_turn = turn % 3 == 2 and store_id in CHEAPEST_FIRST_SECTIONS
-                extra = self._cheapest_first_slice(store_id) if cheapest_turn else self._big_store_hot_slice(store_id)
+                if store_id in BIG_DISCOUNT_SECTIONS and turn % 2 == 1:
+                    extra = self._big_discount_slice(store_id)
+                elif store_id in CHEAPEST_FIRST_SECTIONS and turn % 4 == 2:
+                    extra = self._cheapest_first_slice(store_id)
+                else:
+                    extra = self._big_store_hot_slice(store_id)
             else:
                 items = self._big_store_hot_slice(store_id)
-                extra = self._cheapest_first_slice(store_id)
+                big_turn = store_id == "paris" and self._use_paris_cnstrc() and turn % 2 == 1
+                extra = self._big_discount_slice(store_id) if big_turn else self._cheapest_first_slice(store_id)
             seen = {p.id for p in items}
             return items + [p for p in extra if p.id not in seen]
         if store_id in VTEX_STORES:

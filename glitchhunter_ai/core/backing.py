@@ -82,3 +82,38 @@ def is_backed(best: float, reference: Optional[float]) -> bool:
         return False
     savings = float(reference) - best
     return savings >= BACKED_MIN_SAVINGS_CLP and savings / float(reference) * 100.0 >= BACKED_MIN_DISCOUNT
+
+
+STORY_WINDOW_DAYS = 90
+STORY_MIN_DROP = 10.0       # % bajo su precio habitual para decir que de verdad bajó
+STORY_FLAT_DAYS = 7.0       # desde aquí, un precio que no cambia no es una rebaja
+
+
+def price_story(samples: Iterable[Tuple[Any, Any]], best: float, now: datetime) -> Dict[str, Any]:
+    """
+    Qué dice nuestro historial de un precio que la tienda anuncia rebajado. `samples` = (precio, fecha) en orden.
+    Retorna {'kind', 'since', 'days', 'usual', 'drop_pct'}:
+    - 'real': en los últimos 30 días bajó STORY_MIN_DROP % o más desde su precio habitual;
+    - 'flat': lleva STORY_FLAT_DAYS o más a este precio, o antes estuvo igual o más barato;
+    - 'new': lo conocemos hace muy poco para saberlo.
+    """
+    points = [(at, float(price)) for price, raw in samples
+              if price and float(price) > 0 and (at := parse_utc(raw)) is not None and at <= now]
+    start = len(points)
+    while start > 0 and abs(points[start - 1][1] - best) <= best * 0.02:
+        start -= 1
+    since = points[start][0] if start < len(points) else now
+    days = (now - since).total_seconds() / 86400.0
+    story: Dict[str, Any] = {"kind": "new", "since": since, "days": round(days, 1), "usual": None, "drop_pct": None}
+    before = points[:start]
+    if before:
+        # Solo lo inmediatamente anterior: hace tres meses pudo estar a otro precio de temporada
+        recent = [(price, at.isoformat()) for at, price in before if at >= since - timedelta(days=HISTORY_WINDOW_DAYS)]
+        usual = usual_price(recent, since)
+        if usual and usual["days"] >= 1.0:
+            drop = (usual["price"] - best) / usual["price"] * 100.0
+            story["usual"], story["drop_pct"] = usual["price"], round(max(0.0, drop), 1)
+            story["kind"] = "real" if drop >= STORY_MIN_DROP and days <= HISTORY_WINDOW_DAYS else "flat"
+    if days >= STORY_FLAT_DAYS and story["kind"] == "new":
+        story["kind"] = "flat"
+    return story

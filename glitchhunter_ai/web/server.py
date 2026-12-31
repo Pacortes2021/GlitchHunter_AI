@@ -60,6 +60,7 @@ from glitchhunter_ai.config import (
     WEB_HOST,
     WEB_PORT,
 )
+from glitchhunter_ai.core.backing import parse_utc
 from glitchhunter_ai.core.cart_sniper import generate_direct_add_to_cart_url
 from glitchhunter_ai.core.categories import GENERIC_CATEGORIES, classify_category
 from glitchhunter_ai.core.database import PriceDatabase
@@ -921,6 +922,56 @@ async def get_feed(
         wl_entries = db.get_watchlist_entries()
         db.attach_real_references(posts)
         return _attach_feedback_votes([format_feed_post(p, watchlist_entries=wl_entries) for p in posts])
+
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _load)
+
+
+def _third_party_seller(row: Dict[str, Any]) -> Optional[str]:
+    """Vendedor externo de un producto (None si lo vende la propia tienda o no se sabe)."""
+    seller = str(row.get("seller") or "").strip()
+    own = {"falabella", "sodimac", "tottus"} if row["store_id"] in ("falabella", "sodimac") else {
+        str(row["store_id"]).lower(), str(STORE_NAMES.get(row["store_id"]) or "").lower()}
+    return seller if seller and seller.lower() not in own else None
+
+
+def format_store_offer(row: Dict[str, Any], watchlist_entries: Optional[List[Dict[str, Any]]] = None) -> Dict[str, Any]:
+    """Producto que la tienda anuncia rebajado, con el formato de tarjeta del canal y `store_offer` con lo comprobado."""
+    story = row["story"]
+    since = story["since"].replace(tzinfo=timezone.utc).isoformat()
+    card = format_feed_post({
+        "id": -int(row["row_id"]),   # negativo: no es una publicación del canal
+        "kind": "deal", "product_id": row["product_id"], "store_id": row["store_id"], "best_price": row["best_price"],
+        "discount_pct": row["discount_pct"], "received_at": since, "payload": row, "real_reference": None,
+    }, watchlist_entries=watchlist_entries)
+    card["price_lag_label"] = None
+    card["store_offer"] = {
+        "discount_pct": round(float(row["discount_pct"]), 1),
+        "story": story["kind"], "since": since, "days": story["days"],
+        "usual": story["usual"], "drop_pct": story["drop_pct"], "seller": _third_party_seller(row),
+        "seen_at": parse_utc(row["timestamp"]).replace(tzinfo=timezone.utc).isoformat(),
+    }
+    return card
+
+
+@app.get("/api/store-offers")
+async def get_store_offers(
+    min_discount: float = Query(50, ge=30, le=100, description="Descuento mínimo que anuncia la tienda (%)"),
+    stores: Optional[str] = Query(None, max_length=2000, description="Tiendas separadas por coma"),
+    max_price: float = Query(0, ge=0, description="Precio máximo (0 = sin tope)"),
+    limit: int = Query(1000, ge=1, le=1000, description="Cantidad máxima de productos"),
+):
+    """
+    Todo lo que las tiendas anuncian ahora con ese descuento, y si nuestro historial lo confirma
+    (`store_offer.story`: real, new o flat). `by_store` cuenta también lo que no cupo en `limit`.
+    """
+    store_list = [s.strip().lower() for s in (stores or "").split(",") if s.strip()][:50]
+
+    def _load() -> Dict[str, Any]:
+        found = db.get_store_offers(min_discount, stores=store_list, max_price=max_price, limit=limit)
+        wl_entries = db.get_watchlist_entries()
+        cards = [format_store_offer(r, watchlist_entries=wl_entries) for r in found["offers"]]
+        return {"offers": _attach_feedback_votes(cards), "by_store": found["by_store"]}
 
     loop = asyncio.get_running_loop()
     return await loop.run_in_executor(None, _load)

@@ -65,7 +65,9 @@ except ImportError:
             ProductItem,
         )
 
-from glitchhunter_ai.core.backing import history_start, is_backed, last_sustained_high, parse_utc, usual_price
+from glitchhunter_ai.core.backing import (
+    STORY_WINDOW_DAYS, history_start, is_backed, last_sustained_high, parse_utc, price_story, usual_price,
+)
 
 logger = logging.getLogger("glitchhunter.database")
 
@@ -1909,6 +1911,52 @@ class PriceDatabase:
             return results
 
     _BEST_SQL = "(CASE WHEN p.card_price > 0 AND p.card_price < p.current_price THEN p.card_price ELSE p.current_price END)"
+
+    def get_store_offers(
+        self, min_discount: float, stores: Optional[List[str]] = None, max_price: float = 0.0,
+        limit: int = 1000, max_age_hours: float = 24.0,
+    ) -> Dict[str, Any]:
+        """
+        Todo lo que las tiendas anuncian ahora con `min_discount` % o más, esté o no publicado en el canal.
+        Retorna {'offers', 'by_store'}. Cada oferta trae `story`: qué dice nuestro historial de ese precio. Las
+        rebajas ya comprobadas entran primero; el resto se reparte entre las tiendas, de mayor a menor descuento.
+        `by_store` cuenta todo lo que hay en cada tienda, sin el límite ni el filtro de tiendas.
+        """
+        now = datetime.now(timezone.utc).replace(tzinfo=None)
+        off = f"((p.normal_price - {self._BEST_SQL}) * 100.0 / p.normal_price)"
+        where = ["p.last_updated >= ?", "p.normal_price > 0", "p.current_price > 0",
+                 "(p.in_stock IS NULL OR p.in_stock = 1)", f"ROUND({off}) >= ?"]   # redondeado, como lo muestran las tiendas: 79,5% es -80%
+        params: List[Any] = [(now - timedelta(hours=max_age_hours)).strftime("%Y-%m-%d %H:%M:%S"), float(min_discount)]
+        if max_price > 0:
+            where.append(f"{self._BEST_SQL} <= ?")
+            params.append(float(max_price))
+        with self.get_connection() as conn:
+            by_store = {r[0]: r[1] for r in conn.execute(
+                f"SELECT p.store_id, COUNT(*) FROM products p WHERE {' AND '.join(where)} GROUP BY p.store_id;", params)}
+            if stores:
+                where.append(f"p.store_id IN ({','.join('?' for _ in stores)})")
+                params.extend(stores)
+            rows = [dict(r) for r in conn.execute(f"""
+                WITH backed AS (SELECT DISTINCT product_id FROM offer_feed WHERE backing > '' AND status = 'active'),
+                offers AS (
+                    SELECT p.rowid AS row_id, p.id AS product_id, p.store_id, p.title, p.brand, p.seller, p.category,
+                           p.url, p.image_url, p.current_price, p.card_price, p.normal_price,
+                           p.last_updated AS timestamp, {self._BEST_SQL} AS best_price, {off} AS discount_pct,
+                           p.id IN (SELECT product_id FROM backed) AS is_backed
+                    FROM products p WHERE {' AND '.join(where)}
+                )
+                SELECT *, ROW_NUMBER() OVER (PARTITION BY store_id ORDER BY discount_pct DESC, product_id) AS place
+                FROM offers ORDER BY is_backed DESC, place, discount_pct DESC LIMIT ?;
+            """, params + [int(limit)]).fetchall()]
+            start = (now - timedelta(days=STORY_WINDOW_DAYS)).strftime("%Y-%m-%d %H:%M:%S")
+            for row in rows:
+                history = conn.execute(
+                    "SELECT price, timestamp FROM price_history WHERE product_id = ? AND timestamp >= ? AND price > 0 "
+                    "ORDER BY timestamp;", (row["product_id"], start),
+                ).fetchall()
+                samples = self._comparable_prices(conn, row["product_id"], history)
+                row["story"] = price_story(samples, float(row["best_price"]), now)
+        return {"offers": rows, "by_store": by_store}
 
     def outdated_ids(self, products: Sequence[ProductItem]) -> set:
         """IDs cuya lectura es más antigua que la guardada (p. ej. SoloTodo tras una lectura directa)."""
