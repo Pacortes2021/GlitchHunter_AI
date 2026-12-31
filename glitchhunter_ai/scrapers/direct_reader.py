@@ -722,6 +722,8 @@ class StoreBackoff:
 
     def record_success(self, store_id: str) -> None:
         with self._lock:
+            if self.clock() < self._paused_until.get(store_id, 0.0):
+                return   # respuesta de una petición que ya iba en camino cuando la tienda bloqueó: la pausa sigue
             self._failures.pop(store_id, None)
             self._paused_until.pop(store_id, None)
 
@@ -1158,6 +1160,9 @@ def parse_magento_listing(store_id: str, html: str, category_hint: Optional[str]
 
 
 _MAGENTO_PRODUCT_PAGE = "product-info-main"
+# Responden sus listados pero rechazan sus fichas (HTTP 403), y cada rechazo pausaba la tienda entera: no se piden.
+# Sus ofertas se mantienen vigentes solo por lo que muestran los listados
+NO_PRODUCT_PAGE_STORES = {"falabella"}
 
 
 def parse_magento_product(store_id: str, html: str, url: str) -> Optional[ProductItem]:
@@ -2622,7 +2627,7 @@ class DirectStoreReader:
             return None, "failed"
         status = getattr(resp, "status_code", 0)
         if status in (403, 429):
-            self.backoff.record_block(store_id, f"HTTP {status}")
+            self.backoff.record_block(store_id, f"HTTP {status} en {urllib.parse.urlparse(url).path[:70]}")
             return None, "failed"
         if status >= 500:
             logger.debug("Error temporal HTTP %s en lectura directa de %s (%s).", status, store_id, url)
@@ -2764,7 +2769,7 @@ class DirectStoreReader:
         se agotaron y su ficha queda sin precio: eso no es un bloqueo ni pausa la tienda.
         """
         parser = partial(parse_magento_product, store_id) if store_id in MAGENTO_STORES else PRODUCT_PARSERS.get(store_id)
-        if store_id in VTEX_STORES or parser is None:
+        if store_id in VTEX_STORES or store_id in NO_PRODUCT_PAGE_STORES or parser is None:
             return self.fetch_product(store_id, url), False
         html, outcome = self._get_page(store_id, url, allow_empty=True)
         is_product_page = store_id not in MAGENTO_STORES or _MAGENTO_PRODUCT_PAGE in (html or "")
@@ -2808,6 +2813,8 @@ class DirectStoreReader:
 
     def fetch_product(self, store_id: str, url: str) -> Optional[ProductItem]:
         """Precio en tiempo real de un producto. None si la tienda no responde o está en pausa."""
+        if store_id in NO_PRODUCT_PAGE_STORES:
+            return None
         if store_id == "pcfactory":
             pid = (canonical_product_id("pcfactory", url) or "").split("-", 1)[-1]
             if not pid.isdigit():

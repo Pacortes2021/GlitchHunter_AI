@@ -124,16 +124,38 @@ def test_abc_walks_all_its_sections(monkeypatch):
     assert not reader.backoff.is_paused("abc")
 
 
-def test_falabella_never_asks_more_than_twice_per_turn():
+@pytest.mark.parametrize("store", ["falabella", "sodimac"])
+def test_big_stores_get_two_requests_per_turn(store):
     client = MagicMock()
     client.get.return_value = _response(500)
     reader = DirectStoreReader(client=client)
     for turn in range(1, 13):
-        reader.queue_recheck("falabella", [f"https://www.falabella.com/falabella-cl/product/{turn}/x/{turn}"])
+        reader.queue_recheck(store, [f"https://www.{store}.com/{store}-cl/product/{turn}/x/{turn}"])
         client.get.reset_mock()
-        reader.fetch_hot("falabella")
+        reader.fetch_hot(store)
         assert client.get.call_count <= 2
-    assert reader.recheck_pending("falabella") == 6   # se releyó una cada dos turnos
+        asked = [c.args[0] for c in client.get.call_args_list]
+        assert store != "falabella" or not any("/product/" in url for url in asked)   # sus fichas responden 403
+    assert reader.recheck_pending(store) == 6   # se releyó una cada dos turnos
+
+
+def test_falabella_offers_are_never_reread_in_their_page(pipeline):
+    pipeline.direct_reader = DirectStoreReader(client=MagicMock())
+    lanes = ContinuousReader(pipeline, 1, 60, 180, 60, 900, store_filter=lambda s: s in ("falabella", "sodimac"))
+    assert lanes._recheck_stores == ["sodimac"]
+    assert lanes.reader.fetch_product("falabella", "https://www.falabella.com/falabella-cl/product/1/x/1") is None
+    lanes.reader.client.get.assert_not_called()
+
+
+def test_a_late_answer_does_not_end_the_pause():
+    now = [0.0]
+    backoff = dr.StoreBackoff(clock=lambda: now[0])
+    backoff.record_block("falabella", "HTTP 403")
+    backoff.record_success("falabella")      # iba en camino cuando la tienda bloqueó
+    assert backoff.is_paused("falabella")
+    now[0] = 601.0
+    backoff.record_success("falabella")
+    assert backoff.record_block("falabella", "HTTP 403") == 600.0   # terminada la pausa, un acierto sí limpia la cuenta
 
 
 MENU = """<nav><a href="/sale.html">Sale</a><a href="/zapatillas.html">Zapatillas</a><a href="/hombre/poleras.html">x</a>
