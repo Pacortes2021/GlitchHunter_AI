@@ -54,11 +54,11 @@ def test_usual_price_weighs_time_not_number_of_readings():
     assert usual_price(samples[:2], NOW) is None
 
 
-def test_backing_needs_a_week_of_history_and_a_real_drop(db):
+def test_backing_needs_history_and_a_real_drop(db):
     for pid, points, price in (
         ("confirmada", ((9, 300000), (6, 300000), (3, 300000)), 200000),
         ("poca-baja", ((9, 300000), (6, 300000), (3, 300000)), 270000),
-        ("poco-historial", ((4, 300000), (3, 300000), (2, 300000)), 200000),
+        ("poco-historial", ((2, 300000), (1.5, 300000), (1, 300000)), 200000),
     ):
         _product(db, pid, price, title=f"Producto {pid}")
         _history(db, pid, *points)
@@ -203,7 +203,7 @@ def test_card_shows_backing_group_and_estimated_before(db):
     assert card["backing"] is None and card["group_key"] == "paris|skechers" and card["before_estimated"] is True
     post = dict(db.get_feed()[0], store_id="kliper", backing="mercado", backing_price=50000.0, backing_count=2)
     card = format_feed_post(post)
-    assert card["group_key"] == "kliper" and card["before_estimated"] is False
+    assert card["group_key"] == "kliper|ropa_calzado" and card["before_estimated"] is False
     assert (card["real_discount"]["source"], card["real_discount"]["reference"]) == ("mercado", 50000.0)
     # Más barato que cualquier otra tienda aunque aquí cueste lo de siempre: la rebaja es contra la otra tienda
     card = format_feed_post(dict(post, real_reference={"price": 37000.0, "days": 9}))

@@ -24,6 +24,7 @@ from rich.table import Table
 from glitchhunter_ai.ai_detector.inflation_verifier import InflationVerifier
 from glitchhunter_ai.ai_detector.math_detector import MathAnomalyDetector
 from glitchhunter_ai.ai_detector.semantic_filter import SemanticGlitchFilter
+from glitchhunter_ai.core.backing import is_backed
 from glitchhunter_ai.core.cart_sniper import generate_direct_add_to_cart_url
 from glitchhunter_ai.core.categories import ACCESSORY_CATEGORY, NON_TECH_CATEGORIES, _normalize as _norm_text, classify_category
 from glitchhunter_ai.core.price_signals import AGGREGATOR_SOURCES
@@ -350,7 +351,7 @@ class GlitchHuntingPipeline:
         self.is_scanning = False
         self._rejected_deals: OrderedDict = OrderedDict()   # (product_id, precio) rechazados -> hasta cuándo
         self._next_repost_check = 0.0
-        self._rejected_deals_max = 60000   # con menos, los rechazados se olvidan y vuelven a ocupar los cupos
+        self._rejected_deals_max = 150000   # con menos, los rechazados se olvidan y vuelven a ocupar los cupos
         self._recheck_lock = threading.Lock()
         self._rechecked: Dict[str, float] = {}   # ofertas releídas en su ficha y cuándo
         self.forwarder = None   # core/forwarder.Forwarder: envía cada lectura a otro radar (FORWARD_TO_URL)
@@ -466,7 +467,13 @@ class GlitchHuntingPipeline:
         if not _already_upserted and not self._without_outdated([product]):
             return None
         with self._analyzing([product.id]):
-            return self._analyze_product(product, send_notifications, _already_upserted, _baseline_price)
+            alert = self._analyze_product(product, send_notifications, _already_upserted, _baseline_price)
+            if alert is None:
+                try:
+                    self._publish_confirmed_drop(product)
+                except Exception as exc:
+                    logger.warning("No se pudo publicar la baja comprobada de %s: %s", product.id, exc)
+            return alert
 
     def _without_outdated(self, products: List[ProductItem]) -> List[ProductItem]:
         """
@@ -1472,6 +1479,48 @@ class GlitchHuntingPipeline:
         except Exception as exc:
             logger.warning("No se pudo publicar la baja real de %s: %s", product.id, exc)
 
+    def _publish_confirmed_drop(self, product: ProductItem) -> None:
+        """
+        Publica toda rebaja que nuestro historial confirma, con el mismo criterio de la portada y sin importar el % que
+        anuncie la tienda ni la categoría: una freidora que pasó de $192.990 a $99.990 es mejor oferta que una polera
+        "-60%" que siempre vale lo mismo. Como se mide contra su propio precio, también valen los accesorios y los
+        reacondicionados.
+        """
+        from glitchhunter_ai.config import DEAL_GLITCH_ONLY_STORES
+
+        best = product.best_price
+        if (
+            not isinstance(self.db, PriceDatabase) or not product.in_stock or best <= 0
+            or product.source in AGGREGATOR_SOURCES
+            or product.id.startswith("test-") or getattr(product, "is_mock", False)
+            or product.store_id.lower() in DEAL_GLITCH_ONLY_STORES
+            or SERVICE_RE.search(product.title)
+        ):
+            return
+        key = ("baja", product.id, round(best))
+        if self._is_rejected_deal(key) or not is_backed(best, self.db.recent_high(product.id)):
+            return
+        # Confirmada o no, a este precio no hace falta volver a mirarla en cada lectura
+        self._remember_rejected_deal(key, hours=12)
+        backing = self.db.find_backing(product.id, product.store_id, product.title, best, use_market=False)
+        if not backing or _is_bad_history(product.title, best, backing["price"]):
+            return
+        if self.db.confirm_feed_offer(product.id, best, backing):
+            return
+        usual = float(backing["price"])
+        savings = usual - best
+        discount = savings / usual * 100.0
+        row = self._build_deal_payload(
+            product.model_copy(update={"normal_price": usual}), discount, savings,
+            extra={
+                "verified_drop": True, "evidence_source": "historial_30d",
+                "evidence_label": f"Bajó {discount:.0f}% respecto de su precio habitual",
+            },
+        )
+        self.db.publish_feed_offer(
+            kind="deal", product_id=product.id, store_id=product.store_id, best_price=best, discount_pct=discount, payload=row,
+        )
+
     def _publish_verified_as_deal(
         self, product: ProductItem, reference: float, source: str, label: str, hist_stats: Dict[str, Any],
     ) -> None:
@@ -1913,7 +1962,7 @@ class GlitchHuntingPipeline:
         started = time.monotonic()
         try:
             if keywords is None:
-                keywords = self.db.get_watchlist_keywords()
+                keywords = self.db.get_scan_keywords()
             categories = categories or []
 
             def fetch_store(store_id: str) -> List[List[ProductItem]]:

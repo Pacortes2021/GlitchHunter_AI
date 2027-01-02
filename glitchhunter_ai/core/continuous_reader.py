@@ -130,7 +130,7 @@ class ContinuousReader:
             keywords = (
                 self._watchlist_provider()
                 if self._watchlist_provider is not None
-                else self.pipeline.db.get_watchlist_keywords()
+                else self.pipeline.db.get_scan_keywords()
             )
             if len(keywords) > WATCHLIST_BATCH_SIZE:
                 with self._kw_lock:

@@ -532,6 +532,15 @@ button { cursor: pointer; }
 .deep-off { display: inline-block; margin-top: 2px; background: var(--accent-soft); color: var(--accent-ink); border-radius: 6px; padding: 1px 6px; font-weight: 700; font-size: .78rem; }
 .deep-off.is-big { background: var(--danger-soft); color: var(--danger-ink); }
 .deep-more { margin-top: 10px; width: 100%; }
+.wanted-terms { list-style: none; margin: 10px 0 0; padding: 0; display: flex; flex-wrap: wrap; gap: 6px; }
+.wanted-term { display: inline-flex; border: 1px solid var(--border); border-radius: 999px; overflow: hidden; font-size: .82rem; }
+.wanted-term button { border: 0; background: transparent; color: var(--text); font: inherit; cursor: pointer; padding: 4px 6px 4px 10px; }
+.wanted-term .wanted-forget { color: var(--muted); padding: 4px 9px 4px 4px; }
+.wanted-term button:hover { background: var(--surface-2); }
+@media (max-width: 640px) {
+  .wanted-terms { flex-wrap: nowrap; overflow-x: auto; padding-bottom: 4px; }
+  .wanted-term { flex: 0 0 auto; }
+}
 @media (max-width: 520px) {
   .deep-item { grid-template-columns: 44px 1fr; }
   .deep-img, .deep-img-empty { width: 44px; height: 44px; }

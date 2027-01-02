@@ -77,7 +77,7 @@ class SyncWatchlistCache:
             data = self._get_json(self.url, 6.0)
             keywords = [
                 str(k).strip()
-                for k in (data.get("keywords") if isinstance(data, dict) else [])
+                for k in ((data.get("scan_keywords") or data.get("keywords")) if isinstance(data, dict) else [])
                 if str(k).strip()
             ]
             with self._lock:
