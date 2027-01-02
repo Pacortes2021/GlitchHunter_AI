@@ -192,6 +192,7 @@
         <label class="sort">
           <span class="sr-only">Ordenar por</span>
           <select id="sort-select" aria-label="Ordenar por">
+            <option value="best">Mejores primero</option>
             <option value="recent">Más recientes</option>
             <option value="discount">Mayor % de descuento</option>
             <option value="savings">Mayor ahorro en $</option>
@@ -218,6 +219,16 @@
         <div class="deep-progress" hidden><div id="deep-progress-bar" class="deep-progress-bar"></div></div>
         <ul id="deep-results" class="deep-results"></ul>
         <button id="btn-deep-more" class="btn btn-secondary deep-more" type="button" hidden>Ver más resultados</button>
+      </section>
+
+      <!-- Lo que se ha buscado antes: sus mejores rebajas de hoy, también las que aún no se pueden confirmar -->
+      <section id="wanted" class="deep-search wanted" aria-labelledby="wanted-title" hidden>
+        <h3 id="wanted-title" class="deep-title">🔎 De lo que has buscado</h3>
+        <p class="deep-status">Lo mejor de hoy para tus búsquedas. Lo que buscas también sube en la lista de abajo.</p>
+        <ul id="wanted-terms" class="wanted-terms" aria-label="Búsquedas recordadas"></ul>
+        <ul id="wanted-results" class="deep-results"></ul>
+        <p id="wanted-empty" class="deep-status" hidden>Hoy no hay rebajas de lo que has buscado.</p>
+        <button id="btn-wanted-more" class="btn btn-secondary deep-more" type="button" hidden>Ver más</button>
       </section>
 
       <div id="feed-list" class="feed-list" tabindex="-1" aria-label="Publicaciones del canal"></div>

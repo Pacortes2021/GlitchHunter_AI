@@ -2,7 +2,8 @@
 Respaldo de una publicación: contra qué se comprobó que el precio de verdad bajó.
 
 El "antes" que declara la tienda no es respaldo. Lo es nuestro propio historial (precio habitual de los 30 días
-previos, visto al menos una semana) o la otra tienda más barata que vende el mismo producto.
+previos, visto al menos una semana, o tres días si conocemos el producto hace poco) o la otra tienda más barata que
+vende el mismo producto.
 """
 
 from datetime import datetime, timedelta, timezone
@@ -57,6 +58,33 @@ def usual_price(samples: Iterable[Tuple[Any, Any]], until: datetime) -> Optional
         kept = i + 1 < len(points) and points[i + 1][1] >= price * 0.98
         seen += gap if kept else min(gap, MAX_HOLD_DAYS)
     return {"price": round(price, 2), "days": (until - points[0][0]).total_seconds() / 86400.0, "seen": seen}
+
+
+def _spell_start(points: List[Tuple[datetime, float]], best: float) -> int:
+    """Desde qué lectura está al precio `best` (con 2% de margen). `points` = (fecha, precio) en orden."""
+    start = len(points)
+    while start > 0 and abs(points[start - 1][1] - best) <= best * 0.02:
+        start -= 1
+    return start
+
+
+def usual_before_drop(samples: Iterable[Tuple[Any, Any]], best: float, until: datetime) -> Optional[Dict[str, Any]]:
+    """
+    Precio habitual antes de que quedara en `best`, con `since`: cuándo bajó. Los días que ya lleva rebajado no cuentan
+    como precio habitual: si no, una baja de hace una semana dejaba de serlo. Si no estuvo más caro en los últimos
+    HISTORY_WINDOW_DAYS, es el habitual hasta `until` y `since` queda en None.
+    """
+    points = [(at, float(price)) for price, raw in samples
+              if price and float(price) > 0 and (at := parse_utc(raw)) is not None and at < until]
+    window = timedelta(days=HISTORY_WINDOW_DAYS)
+    start = _spell_start(points, best)
+    since = points[start][0] if start < len(points) else until
+    if start and until - since <= window:
+        usual = usual_price([(price, at.isoformat()) for at, price in points[:start] if at >= since - window], since)
+        if usual:
+            return {**usual, "since": since}
+    usual = usual_price([(price, at.isoformat()) for at, price in points if at >= until - window], until)
+    return {**usual, "since": None} if usual else None
 
 
 def last_sustained_high(samples: Iterable[Tuple[Any, Any]], threshold: float) -> Optional[datetime]:
@@ -123,9 +151,7 @@ def price_story(samples: Iterable[Tuple[Any, Any]], best: float, now: datetime) 
     """
     points = [(at, float(price)) for price, raw in samples
               if price and float(price) > 0 and (at := parse_utc(raw)) is not None and at <= now]
-    start = len(points)
-    while start > 0 and abs(points[start - 1][1] - best) <= best * 0.02:
-        start -= 1
+    start = _spell_start(points, best)
     since = points[start][0] if start < len(points) else now
     days = (now - since).total_seconds() / 86400.0
     story: Dict[str, Any] = {"kind": "new", "since": since, "days": round(days, 1), "usual": None, "drop_pct": None}

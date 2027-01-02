@@ -311,6 +311,12 @@ _GAME_PLATFORMS = {_stems(w) for w in ("ps5", "ps4", "xbox", "playstation", "nin
 _CONSOLE_RE = re.compile(r"^(?:sony |microsoft |nintendo |pack |bundle )*$|\bconsola\b")
 
 
+def store_shelf(store_id: str) -> str:
+    """El rubro de una tienda especializada, o '' si vende de todo."""
+    store = (store_id or "").lower()
+    return _ONLY.get(store) or _DEFAULT.get(store, "")
+
+
 def shelf_category(title: str, store_id: str = "") -> str:
     """Rubro de la página para una oferta; 'otros' solo si ni el título ni la tienda dicen qué es."""
     store = (store_id or "").lower()

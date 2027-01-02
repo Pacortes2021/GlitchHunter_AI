@@ -93,16 +93,13 @@ Para que el radar no dependa de tu computador, instálalo en una máquina gratui
 Un instalador de una línea lo deja como servicio que se reinicia solo y respalda la base de datos todos los días.
 Paso a paso: [deploy/GUIA_ORACLE_CLOUD.md](deploy/GUIA_ORACLE_CLOUD.md).
 
-## 🖥️ Interfaz Web: Vista de Dos Columnas
+## 🖥️ Interfaz Web: la portada
 
-La interfaz fue rediseñada en una estética minimalista **Blanco & Verde Esmeralda**:
-
-* **Columna Izquierda — ⚡ Errores de Precio (Glitches Críticos ≥65%):**
-  Descuentos extremos, errores de digitación de ceros y bugs de liquidación. Incluye botón directo **"Ir a la Tienda"** con el producto real.
-* **Columna Derecha — 🏷️ Ofertas Comerciales Moderadas (40% - 64%):**
-  Descuentos atractivos pero reales de catálogo. Permite filtrar por rangos (≥50%, ≥60%) para cazar ofertas interesantes sin mezclar con los errores críticos.
-* **Filtros por Tienda:** Filtra instantáneamente por Falabella, Ripley, Paris, Líder, Mercado Libre o PC Factory.
-* **Audio ON/OFF:** Sonido de radar al descubrir una nueva oferta vía WebSockets.
+* **Solo rebajas comprobadas.** Entra toda baja de 20% o más (y $5.000 o más) contra el precio que el radar vio antes en esa tienda, o contra la otra tienda más barata. No importa el "antes" que anuncie la tienda: si dice "-60%" y siempre costó lo mismo, no aparece.
+* **Mejores primero.** El orden combina cuánto bajó (en % y en pesos), hace cuánto, si es algo que has buscado o está en tu watchlist, y reparte los lugares entre tiendas y rubros. También se puede ordenar por fecha, % o ahorro.
+* **De lo que has buscado.** La página recuerda tus búsquedas (hasta 30, por 45 días; se guardan solo en tu servidor y se borran con la ×). Con ellas sube lo que calza, lo relee más seguido en las tiendas y muestra sus mejores rebajas, también las que aún no tienen historial para confirmarse.
+* **Lo que anuncian las tiendas.** Al elegir un descuento mínimo se ve todo lo que las tiendas publican con ese %, y cada tarjeta dice si el precio bajó de verdad.
+* **Buscador.** Al escribir busca en todo el catálogo leído; con Enter, también en vivo en cada tienda.
 
 ---
 

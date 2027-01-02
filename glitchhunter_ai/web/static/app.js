@@ -101,6 +101,7 @@
 
   const INITIAL_LIMIT = 500;
   const MATCHING_LIMIT = 1000;   // publicaciones que se traen al aplicar un filtro
+  const GROUP_LIMIT = 100;       // cuántas parecidas se traen al pedirlas
   const GROUP_VISIBLE = 2;       // tarjetas a la vista de una misma línea de productos y tienda
   const PAGE_STEP = 50;          // ofertas visibles por página en el feed
   const POLL_MS = 30000;
@@ -119,7 +120,7 @@
     verifiedAll: true,  // valor de verifiedOnly con "Todos": al elegir un % se muestra todo lo que anuncian las tiendas
     watchlistOnly: false,
     hideExpired: true,  // por defecto ocultar ofertas que subieron de precio o se agotaron
-    sortBy: 'recent'    // 'recent' | 'discount' | 'savings'
+    sortBy: 'best'      // 'best' | 'recent' | 'discount' | 'savings'
   });
   const STATUS_POLL_MS = 60000;
   const STORE_REFRESH_MS = 300000;
@@ -149,7 +150,12 @@
   };
 
   function loadFilters() {
-    let saved = storage.getJSON('glitchhunter_filters_v5', null);
+    let saved = storage.getJSON('glitchhunter_filters_v6', null);
+    if (!saved) {
+      // Hasta la v5 "Más recientes" venía de fábrica: no fue una elección
+      saved = storage.getJSON('glitchhunter_filters_v5', null);
+      if (saved && saved.sortBy === 'recent') delete saved.sortBy;
+    }
     if (!saved) {
       // De la v3 no se recupera verifiedOnly (venía apagado de fábrica); en la v4 no dependía del % elegido
       saved = storage.getJSON('glitchhunter_filters_v4', null)
@@ -168,14 +174,14 @@
       if (typeof saved.verifiedAll === 'boolean') f.verifiedAll = saved.verifiedAll;
       if (typeof saved.watchlistOnly === 'boolean') f.watchlistOnly = saved.watchlistOnly;
       if (typeof saved.hideExpired === 'boolean') f.hideExpired = saved.hideExpired;
-      if (['recent', 'discount', 'savings'].includes(saved.sortBy)) f.sortBy = saved.sortBy;
+      if (['best', 'recent', 'discount', 'savings'].includes(saved.sortBy)) f.sortBy = saved.sortBy;
     }
     return f; // la búsqueda no se recuerda a propósito
   }
 
   function saveFilters() {
     const { search, ...rest } = state.filters;
-    storage.setJSON('glitchhunter_filters_v5', rest);
+    storage.setJSON('glitchhunter_filters_v6', rest);
   }
 
   // ---------------------------------------------------------------------------
@@ -450,6 +456,7 @@
       // mismo precio de siempre
       trust: offer ? { real: 0, fresh: 1, new: offer.seller ? 3 : 2, flat: 4 }[offer.story] : post.backing ? 0 : 2,
       realDrop: offer && offer.story === 'real' ? toNum(offer.drop_pct) : 0,
+      rank: toNum(post.rank_score),   // puntaje del servidor para "Mejores primero"
       hasCardPrice,
       createdAt: post.created_at || post.received_at,
       searchText: normalizeText(`${product.title || ''} ${storeName} ${product.category || ''}`)
@@ -530,7 +537,8 @@
     }
     if (d.hasCardPrice) tags.push('<span class="tag tag-card">💳 Precio tarjeta</span>');
     if (post.__isTest) tags.unshift('<span class="tag tag-test" title="Simulación: no se guarda y desaparece al recargar">🧪 PRUEBA</span>');
-    if (post.is_watchlist_match) tags.push('<span class="tag tag-watch">⭐ Tu watchlist</span>');
+    if (post.searched) tags.push('<span class="tag tag-watch" title="Calza con algo que has buscado en la página">🔎 Lo buscaste</span>');
+    else if (post.is_watchlist_match) tags.push('<span class="tag tag-watch">⭐ Tu watchlist</span>');
 
     const isSocial = evSource === 'descuentos_rata' || evSource === 'odum';
     const evLabel = String(verdict.evidence_label || '');
@@ -638,6 +646,7 @@
     const extraNotes = [
       d.real && d.real.source === 'mercado' && toNum(post.usual_price) > 0 ? `Precio habitual en esta tienda: ${formatCLP(post.usual_price)}` : '',
       low && toNum(low.price) > 0 ? `Ya estuvo a ${formatCLP(low.price)}${low.at ? ` (${formatRelative(low.at)})` : ''}` : '',
+      post.dropped_at && Date.parse(d.createdAt) - Date.parse(post.dropped_at) > 24 * 3600 * 1000 ? `Bajó ${formatRelative(post.dropped_at)}` : '',
       post.before_estimated ? 'Paris informa solo el % de rebaja; el precio puede exigir su tarjeta' : ''
     ].filter(Boolean).map(t => `<div class="price-note">${escapeHtml(t)}</div>`).join('');
 
@@ -820,13 +829,31 @@
     entries.sort((a, b) => {
       // Con un % elegido, primero las que de verdad bajaron y al final las que llevan días al mismo precio
       if (mixed && a.derived.trust !== b.derived.trust) return a.derived.trust - b.derived.trust;
-      if (mixed && by === 'discount' && a.derived.realDrop !== b.derived.realDrop) return b.derived.realDrop - a.derived.realDrop;
-      if (by === 'discount' && b.derived.discount !== a.derived.discount) return b.derived.discount - a.derived.discount;
+      if (mixed && (by === 'discount' || by === 'best') && a.derived.realDrop !== b.derived.realDrop) return b.derived.realDrop - a.derived.realDrop;
+      if (!mixed && by === 'best' && b.derived.rank !== a.derived.rank) return b.derived.rank - a.derived.rank;
+      if ((by === 'discount' || (mixed && by === 'best')) && b.derived.discount !== a.derived.discount) return b.derived.discount - a.derived.discount;
       if (by === 'savings' && b.derived.savings !== a.derived.savings) return b.derived.savings - a.derived.savings;
       if (mixed) return (Date.parse(b.derived.createdAt) || 0) - (Date.parse(a.derived.createdAt) || 0) || b.post.feed_id - a.post.feed_id;
       return b.post.feed_id - a.post.feed_id; // más reciente primero
     });
-    return entries;
+    return by === 'best' && !mixed ? withOpenGroupsTogether(entries) : entries;
+  }
+
+  /** Las parecidas que se pidió ver van juntas, a continuación de la mejor de ellas. */
+  function withOpenGroupsTogether(entries) {
+    if (!state.openGroups.size) return entries;
+    const groups = new Map();
+    const out = [];
+    entries.forEach(entry => {
+      const key = entry.post.group_key;
+      if (!state.openGroups.has(key) || entry.derived.isGlitch) { out.push(entry); return; }
+      if (!groups.has(key)) {
+        groups.set(key, []);
+        out.push(groups.get(key));   // ocupa el lugar de la primera y se llena con las que siguen
+      }
+      groups.get(key).push(entry);
+    });
+    return out.flat();
   }
 
   /** Reordena moviendo los nodos existentes (appendChild mueve, no recrea). */
@@ -838,7 +865,8 @@
   }
 
   function sortKey() {
-    return `${state.filters.sortBy}${storeMode() ? '|tiendas' : ''}`;
+    const groups = state.filters.sortBy === 'best' ? [...state.openGroups].join() : '';
+    return `${state.filters.sortBy}${storeMode() ? '|tiendas' : ''}${groups}`;
   }
 
   /** Una tienda que rebaja toda una línea ocupa pocas tarjetas, salvo que se esté buscando algo en particular. */
@@ -897,7 +925,8 @@
       }
     });
     groups.forEach((g, key) => {
-      if (g.last && g.count > GROUP_VISIBLE && !state.openGroups.has(key)) setGroupButton(g.last.el, key, g.count - GROUP_VISIBLE);
+      const total = Math.max(g.count, state.filters.sortBy === 'best' ? toNum(g.last && g.last.post.group_total) : 0);
+      if (g.last && total > GROUP_VISIBLE && !state.openGroups.has(key)) setGroupButton(g.last.el, key, total - GROUP_VISIBLE);
     });
     const moreBtn = $('btn-feed-more');
     if (moreBtn) {
@@ -907,6 +936,7 @@
     }
     state.lastCounts = [matchedTotal, shown];
     updateSummary(matchedTotal, shown);
+    renderWanted();
     syncFilterControls();
     saveFilters();
   }
@@ -1176,7 +1206,8 @@
     if (f.watchlistOnly) params.set('watchlist', 'true');
     if (f.verifiedOnly) params.set('verified_only', 'true');
     if (f.hideExpired) params.set('active_only', 'true');
-    if (!f.stores.length) params.set('balanced', 'true');   // que una tienda con cientos de ofertas no tape a las demás
+    if (f.sortBy === 'best') params.set('order', 'best');
+    else if (!f.stores.length) params.set('balanced', 'true');   // que una tienda con cientos de ofertas no tape a las demás
     return params;
   }
 
@@ -1272,6 +1303,20 @@
     } catch { /* sin conexión: quedan las publicaciones ya cargadas */ }
   }
 
+  /** Trae las parecidas que no venían en la portada. */
+  async function loadGroup(key) {
+    const params = matchingParams(GROUP_LIMIT);
+    params.set('group', key);
+    try {
+      const res = await fetch(`/api/feed?${params}`);
+      if (!res.ok) return;
+      const posts = await res.json();
+      const { added, replaced } = registerPosts(Array.isArray(posts) ? posts : [], { older: true });
+      replaced.forEach(e => e.el.remove());
+      added.forEach(e => { e.el.hidden = true; $('feed-list').appendChild(e.el); });
+    } catch { /* sin conexión: se muestran las que ya estaban */ }
+  }
+
   function isScrolledAway() {
     return window.scrollY > 240;
   }
@@ -1302,7 +1347,8 @@
       // Mantener la vista: compensar la altura agregada arriba (tarjetas, resumen y chips)
       const delta = document.documentElement.scrollHeight - beforeHeight;
       if (delta !== 0) window.scrollTo({ top: Math.max(0, beforeY + delta), behavior: 'instant' });
-      const visibleNew = added.filter(e => !e.el.hidden).length;
+      // Solo por fecha lo nuevo queda arriba, que es donde lleva el aviso
+      const visibleNew = state.filters.sortBy === 'recent' ? added.filter(e => !e.el.hidden).length : 0;
       if (visibleNew > 0) {
         state.unseenNew += visibleNew;
         updateNewPill();
@@ -1377,7 +1423,11 @@
 
   function notifyNew(all, isTest) {
     // Lo que la portada no muestra tampoco interrumpe, salvo lo vigilado
-    const added = isTest ? all : all.filter(e => matches(e) || e.post.is_watchlist_match);
+    // Con "Mejores primero", solo un error de precio o algo que entra a la primera página
+    const best = state.filters.sortBy === 'best' && !storeMode();
+    const last = best ? sortedEntries().filter(matches)[PAGE_STEP - 1] : null;
+    const standsOut = e => !last || e.derived.isGlitch || e.derived.rank >= last.derived.rank;
+    const added = isTest ? all : all.filter(e => (matches(e) || e.post.is_watchlist_match) && standsOut(e));
     if (!added.length) return;
     const important = added.filter(e => e.derived.isGlitch || e.post.is_watchlist_match);
     if (important.length) sound.ding();
@@ -2033,6 +2083,93 @@
     </li>`;
   }
 
+  // ---------------------------------------------------------------------------
+  // "De lo que has buscado": las búsquedas quedan guardadas en el servidor, ordenan la portada y arman esta sección
+  // ---------------------------------------------------------------------------
+  const WANTED_STEP = window.matchMedia('(max-width: 640px)').matches ? 3 : 6;
+  const WANTED_REFRESH_MS = 10 * 60000;
+  const SEARCH_KEEP_MS = 3000;   // una búsqueda se recuerda si sus resultados quedan este tiempo a la vista
+  const wanted = { queries: [], offers: [], open: false, keepTimer: null };
+
+  async function loadWanted() {
+    const data = await fetch('/api/searches').then(r => (r.ok ? r.json() : null)).catch(() => null);
+    if (!data) return;
+    wanted.queries = Array.isArray(data.queries) ? data.queries : [];
+    wanted.offers = Array.isArray(data.offers) ? data.offers : [];
+    renderWanted();
+  }
+
+  /** Solo en la portada sin filtros: con una búsqueda o un filtro puesto se está mirando otra cosa. */
+  function renderWanted() {
+    const section = $('wanted');
+    if (!section) return;
+    section.hidden = !wanted.queries.length || deep.query.length >= 2 || !groupingActive() || storeMode();
+    if (section.hidden) return;
+    $('wanted-terms').innerHTML = wanted.queries.slice(0, 12).map(s => `<li class="wanted-term">
+      <button type="button" class="wanted-go" data-wanted="${escapeHtml(s.q)}">${escapeHtml(s.q)}</button>
+      <button type="button" class="wanted-forget" data-forget="${escapeHtml(s.q)}" aria-label="Olvidar la búsqueda ${escapeHtml(s.q)}" title="Olvidar">×</button>
+    </li>`).join('');
+    const rows = wanted.open ? wanted.offers : wanted.offers.slice(0, WANTED_STEP);
+    $('wanted-results').innerHTML = rows.map(deepItemHtml).join('');
+    $('wanted-empty').hidden = wanted.offers.length > 0;
+    const more = $('btn-wanted-more');
+    more.hidden = wanted.offers.length <= WANTED_STEP;
+    more.textContent = wanted.open ? 'Ver menos' : `Ver ${wanted.offers.length - WANTED_STEP} más`;
+  }
+
+  function keepSearch(q) {
+    clearTimeout(wanted.keepTimer);
+    if (q.length < 3) return;
+    wanted.keepTimer = setTimeout(async () => {
+      if (deep.query !== q || !deep.local.length) return;
+      try {
+        await authenticatedFetch('/api/searches', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ q })
+        });
+      } catch { /* sin conexión: se recordará la próxima vez */ }
+    }, SEARCH_KEEP_MS);
+  }
+
+  async function forgetSearch(q) {
+    try {
+      const res = await authenticatedFetch(`/api/searches?q=${encodeURIComponent(q)}`, { method: 'DELETE' });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      await loadWanted();
+    } catch {
+      showToast('No se pudo olvidar la búsqueda. Intenta de nuevo.', 'Sin conexión');
+    }
+  }
+
+  function setupWanted(search) {
+    const section = $('wanted');
+    if (!section) return;
+    section.addEventListener('click', (e) => {
+      const go = e.target.closest('[data-wanted]');
+      const forget = e.target.closest('[data-forget]');
+      if (forget) forgetSearch(forget.dataset.forget);
+      else if (go) {
+        search.value = go.dataset.wanted;
+        search.dispatchEvent(new Event('input', { bubbles: true }));
+      } else if (e.target.closest('#btn-wanted-more')) {
+        wanted.open = !wanted.open;
+        renderWanted();
+      }
+    });
+    section.addEventListener('error', replaceBrokenImage, true);
+    loadWanted();
+    setInterval(() => { if (!document.hidden) loadWanted(); }, WANTED_REFRESH_MS);
+  }
+
+  function replaceBrokenImage(e) {
+    if (!e.target || e.target.tagName !== 'IMG') return;
+    const fallback = document.createElement('span');
+    fallback.className = 'deep-img-empty';
+    fallback.setAttribute('aria-hidden', 'true');
+    e.target.replaceWith(fallback);
+  }
+
   function deepRender() {
     const section = $('deep-search');
     if (!section) return;
@@ -2086,6 +2223,7 @@
     deep.local = results || [];
     deep.shown = DEEP_PAGE;
     deepRender();
+    keepSearch(q);
   }
 
   async function deepPoll() {
@@ -2149,8 +2287,11 @@
   function deepSetQuery(raw) {
     const q = String(raw || '').trim().replace(/\s+/g, ' ').slice(0, 60);
     if (q === deep.query) return;
+    const closing = q.length < 2 && deep.query.length >= 2;
     deep.query = q;
     deep.shown = DEEP_PAGE;
+    if (closing) loadWanted();   // lo recién buscado ya aparece al volver a la portada
+    else renderWanted();
     if (deep.liveQuery !== q) {
       clearTimeout(deep.pollTimer);
       deep.jobId = null;
@@ -2185,14 +2326,7 @@
     if (more) more.addEventListener('click', () => { deep.shown += DEEP_PAGE; deepRender(); });
     const deepList = $('deep-results');
     if (deepList) {
-      deepList.addEventListener('error', (e) => {
-        if (e.target && e.target.tagName === 'IMG') {
-          const fallback = document.createElement('span');
-          fallback.className = 'deep-img-empty';
-          fallback.setAttribute('aria-hidden', 'true');
-          e.target.replaceWith(fallback);
-        }
-      }, true);
+      deepList.addEventListener('error', replaceBrokenImage, true);
     }
     if (search.value) deepSetQuery(search.value);
   }
@@ -2323,7 +2457,10 @@
   async function handleCardInteraction(e) {
     const groupBtn = e.target.closest('.btn-group-more');
     if (groupBtn) {
-      state.openGroups.add(groupBtn.dataset.groupKey);
+      const key = groupBtn.dataset.groupKey;
+      groupBtn.disabled = true;
+      if (state.filters.sortBy === 'best') await loadGroup(key);
+      state.openGroups.add(key);
       applyFilters();
       return;
     }
@@ -2389,6 +2526,7 @@
         }, 120);
       });
       setupDeepSearch(search);
+      setupWanted(search);
     }
 
     // Navegación principal simplificada
@@ -2479,6 +2617,7 @@
     $('sort-select').addEventListener('change', (e) => {
       state.filters.sortBy = e.target.value;
       applyFilters({ resetPage: true });
+      if (!storeMode()) loadMatching();   // el servidor elige otras publicaciones según el orden
     });
 
     // Mostrar/ocultar filtros en móvil

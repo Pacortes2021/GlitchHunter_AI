@@ -74,8 +74,10 @@ from glitchhunter_ai.core.models import (
 from glitchhunter_ai.core.best_deals import BestDealsCurator
 from glitchhunter_ai.core.continuous_reader import ContinuousReader
 from glitchhunter_ai.core.forwarder import Forwarder
+from glitchhunter_ai.core.home_rank import HomeRanker, line_key
+from glitchhunter_ai.core.interests import Interests
 from glitchhunter_ai.core.live_search import LiveSearch
-from glitchhunter_ai.core.pipeline import MAJOR_RETAIL_STORES, GlitchHuntingPipeline, PipelineBusyError
+from glitchhunter_ai.core.pipeline import GlitchHuntingPipeline, PipelineBusyError
 from glitchhunter_ai.core.search import watch_pattern, watch_text, watches
 from glitchhunter_ai.core.price_signals import _is_retail_price_point, active_event, is_odd_price, parse_event_windows, risk_tier, price_lag_label
 from glitchhunter_ai.core.store_health import global_store_health
@@ -126,6 +128,8 @@ manager = ConnectionManager()
 db = PriceDatabase()
 pipeline = GlitchHuntingPipeline(db=db)
 best_deals = BestDealsCurator(db)
+interests = Interests(db)
+home_ranker = HomeRanker(db, interests)
 live_search = LiveSearch(pipeline, workers=DIRECT_FETCH_WORKERS)
 
 MAIN_EVENT_LOOP: Optional[asyncio.AbstractEventLoop] = None
@@ -772,18 +776,6 @@ def _real_discount(post: Dict[str, Any], product: Dict[str, Any], verdict: Dict[
     }
 
 
-def _group_key(post: Dict[str, Any], product: Dict[str, Any]) -> str:
-    """
-    Publicaciones que la portada junta en una: la misma línea de productos en una tienda grande (marca, o las dos
-    primeras palabras del título) y todo lo de una tienda chica, que suele rebajar su colección completa de una vez.
-    """
-    store = str(post["store_id"])
-    if store not in MAJOR_RETAIL_STORES:
-        return store
-    line = product.get("brand") or " ".join(re.findall(r"\w+", str(product.get("title") or ""))[:2])
-    return f"{store}|{str(line).lower()}"
-
-
 def format_feed_post(
     post: Dict[str, Any],
     watchlist_entries: Optional[List[Dict[str, Any]]] = None,
@@ -856,7 +848,12 @@ def format_feed_post(
         {"source": post["backing"], "price": post.get("backing_price"), "count": post.get("backing_count")}
         if post.get("backing") else None
     )
-    card["group_key"] = _group_key(post, product)
+    card["group_key"] = line_key(str(post["store_id"]), str(product.get("title") or ""), product.get("brand"), post.get("shelf"))
+    card["group_total"] = post.get("group_total")
+    card["rank_score"] = post.get("rank_score")
+    card["searched"] = bool(post.get("searched"))
+    dropped_at = parse_utc(payload.get("dropped_at"))
+    card["dropped_at"] = dropped_at.replace(tzinfo=timezone.utc).isoformat() if dropped_at else None
     card["previous_low"] = payload.get("previous_low")
     card["usual_price"] = (post.get("real_reference") or {}).get("price")
     card["was_error"] = bool(payload.get("was_error"))
@@ -898,28 +895,33 @@ async def get_feed(
     watchlist: bool = Query(False, description="Solo lo que calza con la watchlist"),
     category: Optional[str] = Query(None, max_length=60, description="Categoría del radar"),
     balanced: bool = Query(False, description="Reparte el límite entre las tiendas en vez de traer solo lo más nuevo"),
+    order: str = Query("recent", pattern="^(recent|best)$", description="best: las mejores ofertas primero (core/home_rank.py)"),
+    group: str = Query("", max_length=200, description="Con order=best, solo las de esta línea de productos (`group_key`)"),
 ):
     """
     Canal de ofertas: cada oferta se publica una sola vez, con su precio y hora de recepción.
-    Ordenado de la más reciente a la más antigua. Los filtros traen también publicaciones antiguas.
+    De la más reciente a la más antigua o, con `order=best`, de mejor a peor (`rank_score`). Los filtros traen también
+    publicaciones antiguas.
     """
     store_list = [s.strip().lower() for s in (stores or "").split(",") if s.strip()][:50]
 
+    filters = dict(
+        min_discount=min_discount, kind=kind, stores=store_list, verified_only=verified_only, active_only=active_only,
+        max_price=max_price, category=category,
+    )
+
     def _load() -> List[Dict[str, Any]]:
-        posts = db.get_feed(
-            after_id=after_id,
-            limit=WATCHLIST_SCAN_LIMIT if watchlist else limit,
-            min_discount=min_discount,
-            kind=kind,
-            stores=store_list,
-            verified_only=verified_only,
-            active_only=active_only,
-            before_id=before_id,
-            diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list),
-            balanced=balanced and not watchlist,
-            max_price=max_price,
-            category=category,
-        )
+        if order == "best" and not (after_id or before_id):
+            posts = home_ranker.top(WATCHLIST_SCAN_LIMIT if watchlist else limit, group=group, **filters)
+        else:
+            posts = home_ranker.add_scores(db.get_feed(
+                after_id=after_id,
+                limit=WATCHLIST_SCAN_LIMIT if watchlist else limit,
+                before_id=before_id,
+                diversify_initial=(after_id == 0 and before_id == 0 and not kind and not store_list),
+                balanced=balanced and not watchlist,
+                **filters,
+            ))
         wl_entries = db.get_watchlist_entries()
         if watchlist:
             posts = [p for p in posts if _match_watchlist_entries(
@@ -1055,9 +1057,35 @@ class LiveSearchRequest(BaseModel):
     q: str = Field(..., min_length=2, max_length=60)
 
 
+@app.get("/api/searches")
+async def get_recent_searches():
+    """Lo que se ha buscado hace poco, y las mejores rebajas de hoy para eso (comprobadas o por confirmar: `story`)."""
+    def _load() -> Dict[str, Any]:
+        return {
+            "queries": interests.recent(),
+            "offers": [{**_local_search_result(r), "asked": r["asked"]} for r in interests.offers()],
+        }
+
+    return await asyncio.get_running_loop().run_in_executor(None, _load)
+
+
+@app.post("/api/searches", dependencies=[Depends(verify_same_origin)])
+async def remember_search(req: LiveSearchRequest):
+    """Recuerda una búsqueda para que la portada muestre primero lo que calza."""
+    saved = await asyncio.get_running_loop().run_in_executor(None, interests.remember, req.q)
+    return {"saved": saved}
+
+
+@app.delete("/api/searches", dependencies=[Depends(verify_same_origin)])
+async def forget_search(q: str = Query(..., min_length=2, max_length=60)):
+    await asyncio.get_running_loop().run_in_executor(None, interests.forget, q)
+    return {"queries": interests.recent()}
+
+
 @app.post("/api/search/live", dependencies=[Depends(verify_same_origin)])
 async def start_live_search(req: LiveSearchRequest):
     """Busca en vivo en el buscador propio de cada tienda compatible. Responde con el trabajo para seguir su avance."""
+    await asyncio.get_running_loop().run_in_executor(None, interests.remember, req.q)
     try:
         job = live_search.start(req.q)
     except ValueError as exc:
@@ -1497,6 +1525,7 @@ def _watchlist_response(extra: Optional[Dict[str, Any]] = None) -> Dict[str, Any
     out: Dict[str, Any] = {
         "keywords": [e["keyword"] for e in entries],
         "entries": [{**e, "pattern": watch_pattern(e["keyword"])} for e in entries],
+        "scan_keywords": db.get_scan_keywords(),   # lo que busca en las tiendas el recolector del Mac
     }
     if extra:
         out.update(extra)
